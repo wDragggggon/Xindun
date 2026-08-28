@@ -1,0 +1,50 @@
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+
+
+DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+DEFAULT_MODEL = "qwen-plus"
+
+
+@dataclass(frozen=True)
+class AgentSettings:
+    api_key: str
+    base_url: str = DEFAULT_BASE_URL
+    model: str = DEFAULT_MODEL
+    max_iterations: int = 6
+    timeout_seconds: float = 60.0
+
+    @property
+    def is_configured(self) -> bool:
+        normalized = self.api_key.strip().lower()
+        placeholder_terms = ("替换", "your", "placeholder", "changeme", "example")
+        return bool(
+            len(normalized) >= 16
+            and not any(term in normalized for term in placeholder_terms)
+        )
+
+
+def _streamlit_secret(name: str) -> str:
+    try:
+        import streamlit as st
+
+        value = st.secrets.get(name, "")
+        return str(value).strip() if value else ""
+    except Exception:
+        return ""
+
+
+def _setting(name: str, default: str = "") -> str:
+    return os.getenv(name, "").strip() or _streamlit_secret(name) or default
+
+
+def get_agent_settings() -> AgentSettings:
+    """Load settings without ever hard-coding or logging the API key."""
+    api_key = _setting("DASHSCOPE_API_KEY") or _setting("BAILIAN_API_KEY")
+    return AgentSettings(
+        api_key=api_key,
+        base_url=_setting("BAILIAN_COMPATIBLE_URL", DEFAULT_BASE_URL).rstrip("/"),
+        model=_setting("BAILIAN_MODEL", DEFAULT_MODEL),
+    )

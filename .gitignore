@@ -1,0 +1,10 @@
+.venv/
+__pycache__/
+*.py[cod]
+.streamlit/secrets.toml
+.env
+patient_data.db
+*.db-wal
+*.db-shm
+clean_*.xlsx
+~$*.xlsx
