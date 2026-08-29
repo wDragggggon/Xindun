@@ -29,7 +29,7 @@ def require_access() -> bool:
     if st.session_state.get("access_authenticated") is True:
         return True
 
-    st.markdown("## 心盾智警 · 受限访问")
+    st.markdown("## 智能心盾 · 受限访问")
     st.caption("该演示包含脱敏临床数据摘要，请输入教师或项目组共享的访问密码。")
     with st.form("access_login", border=True):
         supplied = st.text_input("访问密码", type="password")

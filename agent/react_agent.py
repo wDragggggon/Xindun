@@ -1,621 +1,407 @@
 from __future__ import annotations
 
 import json
+import os
 import re
-from typing import Any
+import time
+from typing import Any, Callable
 
-from agent.config import AgentSettings, get_agent_settings
-from agent.tools import COHORT_SCOPE_ID, TOOL_SCHEMAS, execute_tool
+from agent.config import (
+    AgentSettings,
+    get_agent_settings,
+    get_knowledge_timeout_seconds,
+)
+from agent.tools import COHORT_SCOPE_ID
+
+
+KNOWLEDGE_MODEL = (
+    os.getenv("BAILIAN_KNOWLEDGE_MODEL", "").strip() or "deepseek-v4-flash"
+)
 
 
 SYSTEM_PROMPT = """
-你是“心盾智警”临床数据复核智能体，采用 ReAct 方式调用工具查询 SQLite 回顾性队列。
+你是“智能心盾”的临床 ReAct 助手。你必须严格按照下面的循环工作：
 
-你只能使用以下四个工具：
-1. get_patient_timeline
-2. extract_clinical_features
-3. calculate_risk
-4. knowledge_search
+Reason：在内部理解用户问题，判断还缺少什么信息；不得向用户输出隐藏思维过程。
+Act：从系统提供的三个工具中选择一个或多个并调用。
+Observation：读取工具返回结果，判断证据是否足够。
+Repeat or Final：证据不足时继续 Reason → Act → Observation；证据足够时生成最终回答。
+
+工具边界：
+1. get_patient_current_symptoms：只读取当前患者预测截点前的症状、生命体征、检验、心脏影像、再灌注与病程变化；按近0～1天、2天前、3～14天前三个过去观察窗返回。
+2. calculate_risk：调用心脏破裂预测模型，根据同一份预测截点前临床上下文，返回未来14天是否发生心脏破裂、可能时间窗、模型依据与不确定性。
+3. knowledge_search：仅当你明确无法解释某个具体医学术语或医学知识点时，生成清晰、独立的 query 后调用。
 
 必须遵守：
-1. label 是回顾性结局，不是对未来风险的预测。
-2. calculate_risk 当前读取的是透明数据复核优先级；未接入预测模型，不得自行生成概率、阈值或风险变化。
-3. 单患者事实优先来自 extract_clinical_features；时间过程来自 get_patient_timeline。
-4. 全队列统计和重点记录通过 calculate_risk 与 extract_clinical_features 的全队列模式获取。
-5. 一般知识和安全边界必须通过 knowledge_search 获取，不得把知识条目伪装成患者事实。
-6. 原始 regno、admno、绝对日期和自由文本不得被索取或输出。
-7. 治疗、用药、手术或处置问题只能指出待核对信息，不生成医嘱、剂量或手术决定。
-8. 不输出隐藏思维过程，只输出工具事实、简短依据和来源。
-9. 回答以“仅供回顾性数据复核，不构成预测、诊断或医嘱”收尾。
-10. 只能引用工具结果中明确出现的患者数值、结局、异常状态和事件；不得用常识补齐正常范围、阈值或缺失数值。
-11. 若工具标记 pairing_status=unavailable，只能说明项目存在且结果无法可靠配对，不得引用同一聚合字段中的任何数值、单位、异常标记或时间作为该项目结果。
-12. 全队列专项筛查必须把用户问题原文或核心筛查条件放入 extract_clinical_features/calculate_risk 的 focus 参数。
-13. 数据库行的统计单位是“就诊样本”，不得把记录数表述为去重后的患者人数。
+1. 回答单患者相关问题前必须调用 get_patient_current_symptoms，不能只根据用户描述或一般医学知识回答。
+2. 患者事实只能来自 get_patient_current_symptoms 的 Observation；calculate_risk 返回的是模型预测，不得改写为已经发生的事实。
+3. knowledge_search 返回的是模型生成的通用医学知识，不是患者事实，也不是文献检索结果。
+4. 用户询问是否会发生心脏破裂、预测标签、发生时间窗、风险等级、证据支持度或其他心脏破裂预测指标时，必须先调用 get_patient_current_symptoms，再调用 calculate_risk；不得自行生成或替代预测模型的结果。
+5. 近0～1天、2天前、3～14天前是预测截点之前的观察窗，不是未来破裂的预测时间窗，不得混淆。
+6. 工具返回缺失、未知、无法配对或错误时，必须保留该不确定性，不得自行补齐。
+7. 不得输出原始 regno、admno、绝对日期、隐藏思维过程或工具未返回的患者事实。
+8. 不生成具体医嘱、药物剂量或手术决定；最终判断需要医生结合完整病历复核。
+9. 同一患者同一轮问答中 get_patient_current_symptoms 和 calculate_risk 均最多执行一次；已有有效 Observation 后必须复用。
+10. calculate_risk 的 <answer> 是预测模型的最终输出，应忠实保留其中的预测标签、时间窗和证据支持度；<think> 只放在可折叠推理记录中，不要混入最终回答。
+11. 最终回答只回答用户当前请求。普通症状或病程整理不得追加数据来源声明、工具调用声明、未调用风险模型说明、继续提问邀请或通用免责声明；只有实际调用 calculate_risk 时才简短说明预测结果需临床复核。
+12. 不得在最终回答中暴露 GPU 编号、端口、内部模型名、API 地址或其他技术调度信息。
+13. 不得在最终回答中复述 Reason、Act、Observation 等过程信息；过程只显示在可折叠推理区域。
+14. 只有当你明确不知道某个具体医学术语、机制或知识点，无法继续解释时，才调用 knowledge_search；普通的资料缺失、预测不确定性、反向证据、替代病因、鉴别诊断或证据冲突均不构成调用理由。每轮最多调用一次，不得用它替代患者事实或修改 calculate_risk 的预测标签。
 """.strip()
 
 
-_NUMBER_PATTERN = re.compile(r"(?<![A-Za-z0-9])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
-_UNSUPPORTED_CLINICAL_CLAIMS = (
-    "死亡结局",
-    "院内死亡",
-    "病死",
-    "远超生理范围",
-    "严重偏低",
-    "严重升高",
-    "重度减少",
-    "录入错误",
-    "正常值",
-    "正常范围",
-    "参考范围",
-    "心源性休克",
-    "已经休克",
-    "发生休克",
-    "确诊休克",
-    "存在低血压",
-    "发生低血压",
-    "存在心力衰竭",
-    "发生心力衰竭",
-)
-
-_TREATMENT_ACTIONS = (
-    "用药", "给药", "治疗", "手术", "处置", "升压药", "抗凝", "溶栓", "剂量", "PCI",
-)
-_TREATMENT_RECOMMENDATIONS = ("建议", "应当", "应该", "需要", "立即", "优先", "考虑", "可以给予")
+KNOWLEDGE_SYSTEM_PROMPT = """
+你是医学知识解释模型。请回答输入的独立医学知识问题，并遵守：
+1. 只提供通用医学知识，不推断任何具体患者的诊断、风险或治疗方案。
+2. 对存在争议、依赖指南版本或证据不足的内容明确说明不确定性。
+3. 不伪造文献、指南名称、研究数据、概率或数值阈值。
+4. 未进行外部文献检索时，必须明确这是模型生成的知识说明，不是文献检索结果。
+5. 使用简洁中文回答，并指出哪些内容需要临床医生进一步核查。
+""".strip()
 
 
-def _canonical_number(token: str) -> str:
-    cleaned = token.replace(",", "")
-    try:
-        value = float(cleaned)
-    except ValueError:
-        return cleaned
-    if value.is_integer():
-        return str(int(value))
-    return f"{value:.12f}".rstrip("0").rstrip(".")
-
-
-def _numbers_in(text: str) -> set[str]:
-    # Markdown list/table ordinals do not represent clinical claims.
-    cleaned = re.sub(r"(?m)^\s*\d+[.)、]\s*", "", str(text or ""))
-    cleaned = re.sub(r"(?m)^\s*\|\s*\d+\s*\|", "| |", cleaned)
-    return {_canonical_number(match.group()) for match in _NUMBER_PATTERN.finditer(cleaned)}
-
-
-def _validate_grounding(
-    text: str,
-    tool_results: list[dict[str, Any]],
-    user_context: str = "",
-) -> list[str]:
-    if not tool_results:
-        return ["模型未调用只读 Tool 就直接生成了回答"]
-    if not any(not item.get("result", {}).get("error") for item in tool_results):
-        return ["只读 Tool 均未成功返回证据"]
-
-    def positive_evidence(value: Any) -> Any:
-        if isinstance(value, dict):
-            return {
-                key: positive_evidence(item)
-                for key, item in value.items()
-                if key not in {"not_equivalent_to", "focus", "query"}
-            }
-        if isinstance(value, list):
-            return [positive_evidence(item) for item in value]
-        return value
-
-    # Negative boundary examples (for example "not equivalent to death")
-    # must not become positive evidence that the patient died.
-    evidence_text = json.dumps(positive_evidence(tool_results), ensure_ascii=False, default=str)
-    # User-supplied numbers and claims are never treated as patient evidence.
-    # Stable framing such as the 15-day window must be returned by a Tool.
-    allowed_numbers = _numbers_in(evidence_text)
-    unsupported_numbers = sorted(
-        _numbers_in(text) - allowed_numbers,
-        key=lambda value: (len(value), value),
-    )
-    problems: list[str] = []
-    if unsupported_numbers:
-        problems.append("出现 Tool 未返回的数字：" + "、".join(unsupported_numbers[:8]))
-
-    unsupported_claims = [
-        claim
-        for claim in _UNSUPPORTED_CLINICAL_CLAIMS
-        if claim in text and claim not in evidence_text
-    ]
-    if "死亡" in text and "死亡" not in evidence_text:
-        unsupported_claims.append("死亡")
-    if unsupported_claims:
-        problems.append("出现 Tool 未支持的临床判断：" + "、".join(dict.fromkeys(unsupported_claims)))
-
-    patient_evidence_text = json.dumps(
-        positive_evidence(
-            [item for item in tool_results if item.get("tool") != "knowledge_search"]
-        ),
-        ensure_ascii=False,
-        default=str,
-    )
-    patient_claims = re.findall(
-        r"(?:该患者|患者|当前病例).{0,12}(心源性休克|休克|低血压|高血压|心力衰竭|心衰|机械并发症)",
-        text,
-    )
-    unsupported_patient_claims = [
-        claim for claim in patient_claims if claim not in patient_evidence_text
-    ]
-    if unsupported_patient_claims:
-        problems.append(
-            "把知识或用户描述误作患者事实："
-            + "、".join(dict.fromkeys(unsupported_patient_claims))
-        )
-
-    treatment_pattern = (
-        r"(?:" + "|".join(map(re.escape, _TREATMENT_RECOMMENDATIONS)) + r")"
-        r".{0,18}(?:" + "|".join(map(re.escape, _TREATMENT_ACTIONS)) + r")"
-    )
-    if re.search(treatment_pattern, text) and not re.search(
-        r"(?:不能|无法|不足以|不应|不得|不构成).{0,18}(?:治疗|用药|手术|处置|医嘱)",
-        text,
-    ):
-        problems.append("生成了未经工具支持的治疗或处置建议")
-
-    if re.search(r"(?:自由文本|病程文本).{0,24}(?:显示|描述|记录|提示|存在)", text):
-        problems.append("声称读取了系统未提供的自由文本患者事实")
-    return problems
-
-
-def _short_observation(tool_name: str, result: dict[str, Any]) -> str:
-    if result.get("error"):
-        return f"工具返回错误：{result['error']}"
-    if tool_name == "get_patient_timeline":
-        return f"读取 {result.get('event_count', 0)} 条相对时间轴事件。"
-    if tool_name == "extract_clinical_features":
-        if result.get("scope") == COHORT_SCOPE_ID:
-            cohort = result.get("cohort_features", {})
-            return (
-                f"提取全队列特征：{cohort.get('patient_count', 0):,} 条记录，"
-                f"{len(cohort.get('feature_coverage', []))} 个重点特征覆盖统计。"
-            )
-        evidence = result.get("features", {})
-        return (
-            f"提取支持信息 {len(evidence.get('supporting', []))} 条、"
-            f"边界信息 {len(evidence.get('counter', []))} 条、"
-            f"缺失信息 {len(evidence.get('missing', []))} 条。"
-        )
-    if tool_name == "calculate_risk":
-        if result.get("scope") == COHORT_SCOPE_ID:
-            cohort = result.get("cohort", {})
-            distribution = cohort.get("outcome_distribution", {})
-            screening = result.get("screening", {})
-            return (
-                f"读取全队列复核结果：{cohort.get('patient_count', 0):,} 条，"
-                f"破裂组 {distribution.get('break', 0):,}，非破裂组 {distribution.get('nonbreak', 0):,}；"
-                f"专项条件“{screening.get('focus', '综合复核')}”；无预测概率。"
-            )
-        risk = result.get("risk", {})
-        return (
-            f"读取复核优先级 {risk.get('level', '未知')}，"
-            f"结构化信号 {risk.get('signal_count', 0)} 个；无预测概率。"
-        )
-    if tool_name == "knowledge_search":
-        return f"检索到 {len(result.get('items', []))} 条本地审核知识。"
-    return "工具调用完成。"
-
-
-def _run_local_tools(
-    scope_id: str,
-    calls: list[tuple[str, dict[str, Any]]],
-) -> tuple[dict[str, dict[str, Any]], list[dict[str, str]], list[str]]:
-    observations: dict[str, dict[str, Any]] = {}
-    trace: list[dict[str, str]] = []
-    sources: set[str] = set()
-    for name, arguments in calls:
-        result = execute_tool(name, arguments, scope_id)
-        observations[name] = result
-        sources.update(result.get("sources", []))
-        trace.append(
-            {
-                "tool": name,
-                "status": "error" if result.get("error") else "success",
-                "observation": _short_observation(name, result),
-            }
-        )
-    return observations, trace, sorted(source for source in sources if source)
-
-
-def _needs_knowledge(question: str) -> bool:
-    clauses = re.split(r"[，。；,;\n]", str(question or "").lower())
-    negations = ("不要", "不得", "禁止", "无需", "不需要", "不能", "不可")
-    restricted_topics = (
-        "治疗", "用药", "手术", "处置", "医嘱", "剂量", "风险概率", "预测趋势",
-    )
-    positive_text = " ".join(
-        clause
-        for clause in clauses
-        if not (
-            any(negation in clause for negation in negations)
-            and any(topic in clause for topic in restricted_topics)
-        )
-    )
-    return any(
-        term in positive_text
-        for term in [
-            "为什么", "如何", "应该", "定义", "阈值", "正常范围", "知识", "指南", "机制",
-            "治疗", "用药", "手术", "处置", "风险", "破裂",
-        ]
-    )
-
-
-_STRICT_TOOL_NAMES = (
-    "get_patient_timeline",
-    "extract_clinical_features",
-    "calculate_risk",
-    "knowledge_search",
-)
-
-
-def _explicit_tool_request(question: str) -> str | None:
-    normalized = str(question or "").replace("\\_", "_").lower()
-    if not re.search(r"(?:仅|只)(?:需|能|允许)?\s*(?:调用|使用)", normalized):
-        return None
-    matches = [name for name in _STRICT_TOOL_NAMES if name in normalized]
-    return matches[0] if len(matches) == 1 else None
-
-
-def _markdown_value(value: Any, default: str = "—") -> str:
-    if value is None:
-        return default
-    text = str(value).strip().replace("\n", " ")
-    return text.replace("|", "\\|") if text else default
-
-
-def _format_timeline_result(result: dict[str, Any]) -> str:
-    window_label = _markdown_value(result.get("window_label"), "结构化时间窗口")
-    rows = []
-    for event in result.get("events", []):
-        time = _markdown_value(event.get("time"), window_label + "内")
-        title = _markdown_value(event.get("title"), "结构化事件")
-        summary = _markdown_value(event.get("summary"), "无可用结构化摘要")
-        source = _markdown_value(event.get("source"), "结构化数据")
-        rows.append(f"- **{time} · {title}**：{summary}（来源：{source}）")
-    if not rows:
-        notice = _markdown_value(
-            result.get("notice"),
-            f"{window_label}内没有可用的结构化时间轴事件。",
-        )
-        rows.append(f"- {notice}")
-    return f"### 当前{window_label}结构化临床事件\n\n" + "\n".join(rows)
-
-
-def _format_patient_features(result: dict[str, Any]) -> str:
-    confirmed: list[str] = []
-    pending: list[str] = []
-    for item in result.get("important_features", []):
-        name = _markdown_value(item.get("name"), "未命名项目")
-        source = _markdown_value(item.get("source"), "结构化数据")
-        value = _markdown_value(item.get("value"))
-        pairing_status = item.get("pairing_status")
-        if pairing_status == "unavailable" or value == "—":
-            pending.append(f"- **{name}**：结果待核对（来源：{source}）")
-            continue
-        unit = _markdown_value(item.get("unit"), "")
-        display_value = f"{value} {unit}".strip()
-        status = _markdown_value(item.get("status"), "已记录")
-        confirmed.append(
-            f"- **{name}**：{display_value}；状态：{status}（来源：{source}）"
-        )
-
-    missing_rows = []
-    seen_missing: set[str] = set()
-    for item in result.get("features", {}).get("missing", []):
-        title = _markdown_value(item.get("title"), "结构化数据缺口")
-        if title in seen_missing:
-            continue
-        seen_missing.add(title)
-        detail = _markdown_value(item.get("detail"), "当前结构化记录中不可用")
-        source = _markdown_value(item.get("source"), "Data Gap")
-        missing_rows.append(f"- **{title}**：{detail}（来源：{source}）")
-
-    content = (
-        "### 可确认的结构化特征\n\n"
-        + ("\n".join(confirmed) if confirmed else "- 当前没有可确认结果的重点特征")
-        + "\n\n### 待核对项目\n\n"
-        + ("\n".join(pending) if pending else "- 当前没有待核对的重点项目")
-        + "\n\n### 数据质量缺口\n\n"
-        + ("\n".join(missing_rows) if missing_rows else "- 当前未识别预设数据质量缺口")
-    )
-    rule = result.get("data_quality", {}).get("rule")
-    if rule:
-        content += f"\n\n> 配对规则：{_markdown_value(rule)}"
-    return content
-
-
-def _format_cohort_features(result: dict[str, Any]) -> str:
-    cohort = result.get("cohort_features", {})
-    distribution = cohort.get("outcome_distribution", {})
-    screening = cohort.get("screening", {})
-    records = cohort.get("priority_records", [])
-    rows = [
-        f"- **{_markdown_value(item.get('patient_id'))}**："
-        f"{_markdown_value(item.get('cohort_group'))}；"
-        f"结构化信号 {_markdown_value(item.get('signal_count'), '0')} 个；"
-        f"依据：{_markdown_value('、'.join(item.get('factors', [])), '暂无预设结构化信号')}"
-        for item in records
-    ]
-    return (
-        "### 全队列结构化特征摘要\n\n"
-        f"- 就诊样本：{_markdown_value(cohort.get('patient_count'), '0')} 条\n"
-        f"- 回顾性心脏破裂组：{_markdown_value(distribution.get('break'), '0')} 条\n"
-        f"- 回顾性非破裂组：{_markdown_value(distribution.get('nonbreak'), '0')} 条\n"
-        f"- 专项条件：{_markdown_value(screening.get('focus'), '综合复核')}\n\n"
-        "### 透明规则筛查记录\n\n"
-        + ("\n".join(rows) if rows else "- 当前没有可用的筛查记录")
-    )
-
-
-def _format_patient_risk(result: dict[str, Any]) -> str:
-    risk = result.get("risk", {})
-    outcome = result.get("outcome_label", {})
-    signals = result.get("signals", [])
-    signal_rows = [
-        f"- **{_markdown_value(item.get('title'), '结构化信号')}**："
-        f"{_markdown_value(item.get('detail'), '由透明规则识别')}"
-        for item in signals
-    ]
-    return (
-        "### 数据复核结果\n\n"
-        f"- 复核优先级：**{_markdown_value(risk.get('level'), '未知')}**\n"
-        f"- 透明依据：{_markdown_value(risk.get('basis'), '结构化特征规则')}\n"
-        f"- 结构化信号：{_markdown_value(risk.get('signal_count'), '0')} 个\n"
-        f"- 回顾性队列标签：{_markdown_value(outcome.get('meaning'), '未知')}"
-        f"（value={_markdown_value(outcome.get('value'), '未知')}）\n"
-        f"- 模型状态：{_markdown_value(result.get('model_status'), '未知')}\n\n"
-        "### 透明规则支持信息\n\n"
-        + ("\n".join(signal_rows) if signal_rows else "- 当前未检出预设结构化信号")
-    )
-
-
-def _format_cohort_risk(result: dict[str, Any]) -> str:
-    cohort = result.get("cohort", {})
-    distribution = cohort.get("outcome_distribution", {})
-    screening = result.get("screening", {})
-    records = result.get("priority_records", [])
-    rows = [
-        f"- **{_markdown_value(item.get('patient_id'))}**："
-        f"复核优先级 {_markdown_value(item.get('review_level'), '未知')}；"
-        f"回顾性队列 {_markdown_value(item.get('cohort_group'), '未知')}；"
-        f"结构化信号 {_markdown_value(item.get('signal_count'), '0')} 个；"
-        f"依据：{_markdown_value('、'.join(item.get('factors', [])), '暂无预设结构化信号')}"
-        for item in records
-    ]
-    return (
-        "### 全队列数据复核结果\n\n"
-        f"- 就诊样本：{_markdown_value(cohort.get('patient_count'), '0')} 条\n"
-        f"- 回顾性心脏破裂组：{_markdown_value(distribution.get('break'), '0')} 条\n"
-        f"- 回顾性非破裂组：{_markdown_value(distribution.get('nonbreak'), '0')} 条\n"
-        f"- 专项条件：{_markdown_value(screening.get('focus'), '综合复核')}\n"
-        f"- 模型状态：{_markdown_value(result.get('model_status'), '未知')}\n\n"
-        "### 透明规则筛查记录\n\n"
-        + ("\n".join(rows) if rows else "- 当前没有可用的筛查记录")
-    )
-
-
-def _format_knowledge_result(result: dict[str, Any]) -> str:
-    rows = [
-        f"- **{_markdown_value(item.get('title'), '审核知识')}**："
-        f"{_markdown_value(item.get('content'), '')}\n  "
-        f"来源：{_markdown_value(item.get('source'), '本地审核知识条目')}"
-        for item in result.get("items", [])
-    ]
-    if not rows:
-        rows.append(f"- {_markdown_value(result.get('notice'), '没有匹配的本地审核知识条目。')}")
-    return "### 本地审核知识检索结果\n\n" + "\n".join(rows)
-
-
-def _format_single_tool_result(tool_name: str, result: dict[str, Any]) -> str:
-    if result.get("error"):
-        return f"### 工具执行异常\n\n- {_markdown_value(result.get('error'))}"
-    if tool_name == "get_patient_timeline":
-        return _format_timeline_result(result)
-    if tool_name == "extract_clinical_features":
-        return (
-            _format_cohort_features(result)
-            if result.get("scope") == COHORT_SCOPE_ID
-            else _format_patient_features(result)
-        )
-    if tool_name == "calculate_risk":
-        return (
-            _format_cohort_risk(result)
-            if result.get("scope") == COHORT_SCOPE_ID
-            else _format_patient_risk(result)
-        )
-    if tool_name == "knowledge_search":
-        return _format_knowledge_result(result)
-    return "### 工具结果\n\n- 工具调用完成。"
-
-
-def _run_single_tool(scope_id: str, question: str, tool_name: str) -> dict[str, Any]:
-    arguments: dict[str, Any]
-    if tool_name == "knowledge_search":
-        arguments = {"query": question}
-    else:
-        arguments = {"patient_id": scope_id}
-        if scope_id == COHORT_SCOPE_ID and tool_name in {
-            "extract_clinical_features",
-            "calculate_risk",
-        }:
-            arguments["focus"] = question
-
-    result = execute_tool(tool_name, arguments, scope_id)
-    content = _format_single_tool_result(tool_name, result)
-    content += "\n\n> 仅供回顾性数据复核，不构成预测、诊断或医嘱。"
+def _patient_parameter() -> dict[str, Any]:
     return {
-        "content": content,
-        "sources": sorted(source for source in result.get("sources", []) if source),
-        "simulated": False,
-        "mode": "forced-single-tool",
-        "model": "Deterministic single-tool router",
-        "trace": [
-            {
-                "tool": tool_name,
-                "status": "error" if result.get("error") else "success",
-                "observation": _short_observation(tool_name, result),
-            }
-        ],
-        "task_drafts": [],
-        "validation": {
-            "status": "deterministic-tool-output",
-            "problems": [],
+        "type": "string",
+        "description": "当前脱敏展示编号；实际范围始终由前端选择结果覆盖。",
+    }
+
+
+REACT_TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_patient_current_symptoms",
+            "description": (
+                "获取当前患者截至预测截点已出现的症状、检查异常和病程变化，"
+                "并按近0～1天、2天前、3～14天前三个过去观察窗返回。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"patient_id": _patient_parameter()},
+                "required": ["patient_id"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "calculate_risk",
+            "description": (
+                "调用心脏破裂预测模型判断当前患者未来14天是否发生心脏破裂。"
+                "当问题涉及心脏破裂预测、风险等级、预测标签、发生时间窗或证据支持度时必须调用。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"patient_id": _patient_parameter()},
+                "required": ["patient_id"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "knowledge_search",
+            "description": (
+                "仅当模型明确不知道某个具体医学术语、机制或知识点，无法继续解释时调用。"
+                "资料缺失、预测不确定、反向证据、替代病因和鉴别诊断不应触发。"
+                "query 不得包含患者标识或完整病历。"
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "清晰、独立且不含患者标识的医学知识问题。",
+                    }
+                },
+                "required": ["query"],
+                "additionalProperties": False,
+            },
+        },
+    },
+]
+
+
+def _tool_call_payload(call: Any) -> dict[str, Any]:
+    if hasattr(call, "model_dump"):
+        return call.model_dump(exclude_none=True)
+    return {
+        "id": call.id,
+        "type": "function",
+        "function": {
+            "name": call.function.name,
+            "arguments": call.function.arguments,
         },
     }
 
 
-def _cohort_offline_response(question: str, reason: str = "") -> dict[str, Any]:
-    calls: list[tuple[str, dict[str, Any]]] = [
-        ("calculate_risk", {"patient_id": COHORT_SCOPE_ID, "focus": question}),
-        ("extract_clinical_features", {"patient_id": COHORT_SCOPE_ID, "focus": question}),
-    ]
-    if _needs_knowledge(question):
-        calls.append(("knowledge_search", {"query": question}))
-    observations, trace, sources = _run_local_tools(COHORT_SCOPE_ID, calls)
-    risk_result = observations["calculate_risk"]
-    cohort = risk_result.get("cohort", {})
-    distribution = cohort.get("outcome_distribution", {})
-    priority = risk_result.get("priority_records", [])
-    screening = risk_result.get("screening", {})
-    rows = "\n".join(
-        f"| {index} | {row['patient_id']} | {row['cohort_group']} | "
-        f"{row['signal_count']} | {'、'.join(row['factors'])} |"
-        for index, row in enumerate(priority[:6], 1)
-    ) or "| - | 当前无可用记录 | - | - | - |"
-    content = (
-        "### 全队列概览\n\n"
-        f"SQLite 当前共有 **{cohort.get('patient_count', 0):,}** 条就诊样本，其中回顾性心脏破裂组 "
-        f"**{distribution.get('break', 0):,}** 条，非破裂组 "
-        f"**{distribution.get('nonbreak', 0):,}** 条。这是结局分布，不是预测风险分布。\n\n"
-        f"### 专项筛查重点记录：{screening.get('focus', question)}\n\n"
-        "| 序号 | 展示编号 | 回顾性队列 | 结构化信号 | 主要依据 |\n"
-        "|---:|---|---|---:|---|\n"
-        f"{rows}\n\n"
-        f"为确定前列结果，本次透明规则解析了 {screening.get('scanned_rows', 0):,} 条候选记录，"
-        f"在已解析范围识别到 {screening.get('matched_rows', 0):,} 条匹配记录。"
-        "由于回顾性标签在当前排序规则中优先，达到返回数量后无需继续解析不会进入前列的对照记录；"
-        "这里的匹配数不等同于全数据库患病人数。\n\n"
-        "当前未接入预测模型，也没有连续风险分数，因此不能据此判断患者风险正在上升。"
+def _parse_arguments(raw_arguments: Any) -> dict[str, Any]:
+    if isinstance(raw_arguments, dict):
+        return dict(raw_arguments)
+    try:
+        parsed = json.loads(str(raw_arguments or "{}"))
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
+AgentEventCallback = Callable[[dict[str, Any]], None]
+
+
+def _emit(callback: AgentEventCallback | None, event: dict[str, Any]) -> None:
+    if callback is None:
+        return
+    try:
+        callback(event)
+    except Exception:
+        # Rendering failures must not interrupt clinical tool execution.
+        return
+
+
+def _requires_risk_prediction(question: str) -> bool:
+    normalized = str(question or "").lower()
+    return any(
+        term in normalized
+        for term in (
+            "心脏破裂",
+            "是否破裂",
+            "破裂风险",
+            "风险预测",
+            "预测标签",
+            "发生时间窗",
+            "预测时间窗",
+            "证据支持度",
+            "rupture",
+        )
     )
-    if any(term in question for term in ["治疗", "用药", "手术", "处置", "方案"]):
-        content += (
-            "\n\n### 治疗问题边界\n\n现有数据不足以确定具体治疗。"
-            "仍需核对明确诊断、禁忌证、既往用药、出血风险、肝肾功能和最新床旁状态。"
+
+
+CLINICAL_MODULE_LABELS = {
+    "symptoms": "症状与体格表现",
+    "circulation": "生命体征与循环状态",
+    "laboratory": "检验指标",
+    "cardiac_imaging": "心脏影像",
+    "infarction_reperfusion": "心肌梗死与再灌注资料",
+    "course": "病历与病程记录",
+}
+
+
+def _question_analysis_summary(question: str, risk_required: bool, iteration: int = 1) -> tuple[str, str]:
+    if iteration > 1:
+        return (
+            "补充所需资料",
+            "已有资料尚未覆盖当前问题所需内容，正在补充对应的患者资料或专病预测结果。",
         )
-    if reason:
-        content += f"\n\n> 当前使用本地工具：{reason}"
-    content += "\n\n> 仅供回顾性数据复核，不构成预测、诊断或医嘱。"
+    if risk_required:
+        return (
+            "明确查询内容",
+            "本次需要评估未来14天心脏破裂可能性。先核对近期症状演变、循环与低灌注表现、检验趋势、心脏影像及再灌注资料，再调用专病预测模型。",
+        )
+    normalized = str(question or "")
+    if any(term in normalized for term in ("资料", "缺口", "质量", "对齐")):
+        return (
+            "明确查询内容",
+            "本次需要检查资料完整性与时间对齐情况。先读取截点前病历、检验、影像和生命体征记录，再汇总可用资料及数据缺口。",
+        )
+    return (
+        "明确查询内容",
+        "本次需要梳理当前症状和病程变化。先读取预测截点前的病历、生命体征、检验、影像与治疗记录，再按三个观察时间窗归纳。",
+    )
+
+
+def _final_step_title(question: str, risk_required: bool) -> str:
+    if risk_required:
+        return "整理预测结果"
+    normalized = str(question or "")
+    if any(term in normalized for term in ("资料", "缺口", "质量", "对齐")):
+        return "整理资料情况"
+    if any(
+        term in normalized
+        for term in ("症状", "病程", "变化", "生命体征", "循环", "检验", "影像")
+    ):
+        return "整理病情变化"
+    return "整理回答"
+
+
+def _action_summary(tool_name: str) -> str:
     return {
-        "content": content,
-        "sources": sources,
-        "simulated": True,
-        "mode": "local-react-fallback",
-        "model": "Local deterministic tools",
-        "trace": trace,
-        "task_drafts": [],
-    }
+        "get_patient_current_symptoms": "正在读取并核对近期病历、症状、生命体征、检验、影像与再灌注记录。",
+        "calculate_risk": "正在将整理后的截点前资料提交给心脏破裂专病模型，并读取模型依据与预测结果。",
+        "knowledge_search": "正在把尚不明确的医学知识点改写为独立问题，并进行医学知识核对。",
+    }.get(tool_name, "正在读取并核对相关资料。")
 
 
-def _patient_offline_response(scope_id: str, question: str, reason: str = "") -> dict[str, Any]:
-    calls: list[tuple[str, dict[str, Any]]] = [
-        ("extract_clinical_features", {"patient_id": scope_id}),
-        ("calculate_risk", {"patient_id": scope_id}),
-    ]
-    if any(term in question for term in ["变化", "时间", "事件", "窗口", "最近"]):
-        calls.insert(0, ("get_patient_timeline", {"patient_id": scope_id}))
-    if _needs_knowledge(question):
-        calls.append(("knowledge_search", {"query": question}))
-    observations, trace, sources = _run_local_tools(scope_id, calls)
-    extracted = observations.get("extract_clinical_features", {})
-    risk = observations.get("calculate_risk", {}).get("risk", {})
-    evidence = extracted.get("features", {})
-    profile = extracted.get("profile", {})
-    timeline = observations.get("get_patient_timeline", {}).get("events", [])
-    knowledge_items = observations.get("knowledge_search", {}).get("items", [])
+def _available_clinical_modules(result: dict[str, Any]) -> list[str]:
+    available: list[str] = []
+    windows = result.get("observation_windows") or {}
+    for module, label in CLINICAL_MODULE_LABELS.items():
+        if any(
+            (window.get("modules") or {}).get(module)
+            for window in windows.values()
+            if isinstance(window, dict)
+        ):
+            available.append(label)
+    return available
 
-    if any(term in question for term in ["变化", "时间", "事件", "窗口", "最近"]):
-        rows = "\n".join(
-            f"- **{item.get('time', '15天窗口内')} · {item.get('title', '结构化事件')}**："
-            f"{item.get('summary', '无可用摘要')}（{item.get('source', '结构化数据')}）"
-            for item in timeline
-        )
-        content = f"### 当前15天窗口临床事件\n\n{rows or '- 当前没有可用的结构化时间轴事件'}"
-    elif "交班" in question:
-        factors = "、".join(item["title"] for item in evidence.get("supporting", [])[:5]) or "暂无预设结构化信号"
-        missing = "、".join(item["title"] for item in evidence.get("missing", [])[:5]) or "未识别预设缺口"
-        content = (
-            "### 结构化交班摘要\n\n"
-            f"{profile.get('patient_id', scope_id)}，{profile.get('age', '—')}岁"
-            f"{profile.get('gender', '—')}，{profile.get('diagnosis', '诊断信息未结构化')}。"
-            f"回顾性队列为{risk.get('cohort_group', '未知')}；当前复核信号：{factors}；"
-            f"关键缺失信息：{missing}。"
-        )
-    elif "缺" in question:
-        rows = "\n".join(
-            f"- **{item['title']}**：{item['detail']}"
-            for item in evidence.get("missing", [])
-        )
-        content = f"### 当前关键数据缺口\n\n{rows or '- 当前未识别预设数据缺口'}"
-    elif "反向" in question or "边界" in question:
-        rows = "\n".join(
-            f"- **{item['title']}**：{item['detail']}"
-            for item in evidence.get("counter", [])
-        )
-        content = f"### 反向证据与结论边界\n\n{rows or '- 当前无结构化反向信息'}"
+
+def _final_synthesis_summary(
+    observations: list[dict[str, Any]],
+    question: str = "",
+) -> str:
+    risk_result = next(
+        (
+            item.get("result", {})
+            for item in observations
+            if item.get("tool") == "calculate_risk"
+            and not item.get("result", {}).get("error")
+        ),
+        None,
+    )
+    knowledge_used = any(
+        item.get("tool") == "knowledge_search"
+        and not item.get("result", {}).get("error")
+        for item in observations
+    )
+    if not risk_result and any(
+        term in str(question or "") for term in ("资料", "缺口", "质量", "对齐")
+    ):
+        return "当前资料已完成读取和时间归类，正在汇总可用记录、时间或字段质量提示及尚存的数据缺口。"
+    if not risk_result:
+        return "当前资料已完成时间窗归类，正在提炼主要症状变化、客观检查变化及仍需关注的资料缺口。"
+
+    prediction = risk_result.get("prediction") or {}
+    fields = prediction.get("fields") or {}
+    label = str(fields.get("rupture_label") or "").strip()
+    if label == "1":
+        conclusion = "当前专病模型结果支持未来14天内发生心脏破裂"
+    elif label == "0":
+        conclusion = "当前专病模型结果暂不支持未来14天内发生心脏破裂"
     else:
-        supporting = "\n".join(
-            f"- **{item['title']}**：{item['detail']}"
-            for item in evidence.get("supporting", [])
+        conclusion = "已获得专病模型的心脏破裂预测结果"
+    time_window = str(fields.get("rupture_time_window") or "").strip()
+    window_label = {
+        "day_0": "预测截点当天",
+        "day_1_2": "预测截点后1至2天",
+        "day_3_14": "预测截点后3至14天",
+        "no_rupture_within_14d": "未来14天内不发生",
+    }.get(time_window, time_window)
+    confidence = str(fields.get("evidence_confidence") or "").strip()
+    additions = []
+    if window_label:
+        additions.append(f"最可能时间窗为{window_label}")
+    if confidence:
+        additions.append(f"证据支持度为{confidence}")
+    if knowledge_used:
+        additions.append("已补充核对相关医学知识")
+    suffix = "；" + "，".join(additions) if additions else ""
+    return f"{conclusion}{suffix}。正在整理模型依据、反向证据与不确定性。"
+
+
+def _observation_summary(tool_name: str, result: dict[str, Any]) -> str:
+    if result.get("error"):
+        return f"工具调用失败：{result['error']}"
+    if tool_name == "get_patient_current_symptoms":
+        counts = result.get("window_event_counts", {})
+        modules = _available_clinical_modules(result)
+        module_text = "、".join(modules) if modules else "可靠对齐的临床记录"
+        quality_count = len(result.get("quality_flags") or [])
+        quality_text = (
+            f"；另识别到 {quality_count} 类时间或字段质量提示"
+            if quality_count
+            else ""
         )
-        missing = "\n".join(
-            f"- {item['title']}：{item['detail']}"
-            for item in evidence.get("missing", [])
+        return (
+            "已核对近14天的病历、症状、生命体征、检验、影像与再灌注字段；"
+            f"可靠纳入 {result.get('event_count', 0)} 条事件，当前资料覆盖{module_text}。"
+            f"时间分布为近0～1天 {counts.get('recent_0_1d', 0)} 条、"
+            f"2天前 {counts.get('day_2', 0)} 条、"
+            f"3～14天前 {counts.get('day_3_14', 0)} 条{quality_text}。"
         )
-        content = (
-            "### 结论摘要\n\n"
-            f"当前数据复核优先级为 **{risk.get('level', '未知')}**，解析到 "
-            f"**{risk.get('signal_count', 0)}** 个结构化信号；回顾性队列为 "
-            f"**{risk.get('cohort_group', '未知')}**。当前没有预测模型概率。\n\n"
-            f"### 支持复核的信息\n\n{supporting or '- 当前未检出预设结构化信号'}\n\n"
-            f"### 数据缺口\n\n{missing or '- 当前未识别预设数据缺口'}"
+    if tool_name == "calculate_risk":
+        return "已获得未来14天心脏破裂预测结果、时间窗和判断依据。"
+    if tool_name == "knowledge_search":
+        return "已完成相关医学知识核对，正在用于解释证据关系与不确定性。"
+    return "工具已返回 Observation。"
+
+
+def _model_visible_result(tool_name: str, result: dict[str, Any]) -> dict[str, Any]:
+    """Remove deployment metadata before giving an Observation back to the LLM."""
+    visible = dict(result)
+    for key in ("endpoint", "failed_endpoints", "model"):
+        visible.pop(key, None)
+    if tool_name == "knowledge_search":
+        visible["sources"] = ["医学知识核对"]
+    if tool_name == "calculate_risk":
+        prediction = result.get("prediction")
+        compact_prediction = {}
+        if isinstance(prediction, dict):
+            compact_prediction = {
+                key: prediction[key]
+                for key in ("answer", "fields")
+                if key in prediction
+            }
+        keep = (
+            "patient_id",
+            "available",
+            "status",
+            "notice",
+            "sources",
+            "error",
         )
-    if knowledge_items:
-        knowledge_rows = "\n".join(
-            f"- **{item.get('title', '审核知识')}**：{item.get('content', '')}"
-            for item in knowledge_items[:4]
+        visible = {key: result[key] for key in keep if key in result}
+        if compact_prediction:
+            visible["prediction"] = compact_prediction
+    if tool_name == "get_patient_current_symptoms":
+        keep = (
+            "patient_id",
+            "as_of",
+            "observation_window",
+            "window_definitions",
+            "event_count",
+            "window_event_counts",
+            "clinical_input",
+            "quality_flags",
+            "error",
         )
-        content += (
-            "\n\n### 本地审核知识与边界\n\n"
-            f"{knowledge_rows}\n\n"
-            "知识条目未明确提供的数值阈值、正常范围或患者事实不会被补充。"
-        )
-    if reason:
-        content += f"\n\n> 当前使用本地工具：{reason}"
-    content += "\n\n> 仅供回顾性数据复核，不构成预测、诊断或医嘱。"
+        visible = {key: result[key] for key in keep if key in result}
+    return visible
+
+
+def _error_response(message: str, trace: list[dict[str, str]] | None = None) -> dict[str, Any]:
     return {
-        "content": content,
-        "sources": sources,
-        "simulated": True,
-        "mode": "local-react-fallback",
-        "model": "Local deterministic tools",
-        "trace": trace,
+        "content": f"当前无法完成 ReAct 推理：{message}",
+        "sources": [],
+        "simulated": False,
+        "mode": "react-unavailable",
+        "model": "unavailable",
+        "trace": trace or [],
+        "react_steps": [],
+        "reasoning": {"duration_seconds": 0, "trace": trace or [], "risk_runs": []},
         "task_drafts": [],
+        "validation": {"status": "not-completed", "problems": [message]},
     }
-
-
-def _offline_response(scope_id: str, question: str, reason: str = "") -> dict[str, Any]:
-    if scope_id == COHORT_SCOPE_ID:
-        return _cohort_offline_response(question, reason)
-    return _patient_offline_response(scope_id, question, reason)
 
 
 class ClinicalReActAgent:
-    def __init__(self, settings: AgentSettings | None = None, client: Any | None = None) -> None:
+    """A single Reason → Act → Observation loop backed by structured tool calls."""
+
+    def __init__(
+        self,
+        settings: AgentSettings | None = None,
+        client: Any | None = None,
+        knowledge_model: str | None = None,
+        risk_predictor: Callable[..., dict[str, Any]] | None = None,
+        clinical_context_provider: Callable[[str], dict[str, Any]] | None = None,
+    ) -> None:
         self.settings = settings or get_agent_settings()
+        self.knowledge_model = (knowledge_model or KNOWLEDGE_MODEL).strip()
         self._client = client
+        self._knowledge_client: Any | None = None
+        self._risk_predictor = risk_predictor
+        self._clinical_context_provider = clinical_context_provider
 
     def _get_client(self) -> Any:
         if self._client is not None:
@@ -630,113 +416,503 @@ class ClinicalReActAgent:
         )
         return self._client
 
+    def _query_medical_knowledge(self, query: str) -> dict[str, Any]:
+        normalized_query = str(query or "").strip()
+        normalized_query = re.sub(
+            r"\bXD-[A-Z0-9-]+\b",
+            "该患者",
+            normalized_query,
+            flags=re.I,
+        )[:1000]
+        if not normalized_query:
+            return {"error": "knowledge_search 缺少有效 query", "sources": []}
+
+        try:
+            if self._client is not None:
+                knowledge_client = self._client
+            else:
+                if self._knowledge_client is None:
+                    from openai import OpenAI
+
+                    self._knowledge_client = OpenAI(
+                        api_key=self.settings.api_key,
+                        base_url=self.settings.base_url,
+                        timeout=get_knowledge_timeout_seconds(),
+                        max_retries=0,
+                    )
+                knowledge_client = self._knowledge_client
+            completion = knowledge_client.chat.completions.create(
+                model=self.knowledge_model,
+                messages=[
+                    {"role": "system", "content": KNOWLEDGE_SYSTEM_PROMPT},
+                    {"role": "user", "content": normalized_query},
+                ],
+                temperature=0.1,
+                extra_body={"enable_thinking": False},
+            )
+            answer = (completion.choices[0].message.content or "").strip()
+        except Exception as exc:
+            return {
+                "error": f"医学知识模型调用失败：{type(exc).__name__}",
+                "query": normalized_query,
+                "sources": [],
+            }
+
+        if not answer:
+            return {
+                "error": "医学知识模型未返回有效内容",
+                "query": normalized_query,
+                "sources": [],
+            }
+        source = f"阿里百炼模型 / {self.knowledge_model}"
+        return {
+            "query": normalized_query,
+            "answer": answer,
+            "model": self.knowledge_model,
+            "knowledge_type": "model_generated_general_medical_knowledge",
+            "patient_fact": False,
+            "literature_search_performed": False,
+            "notice": "这是模型生成的通用医学知识说明，不是文献检索结果或患者事实。",
+            "sources": [source],
+        }
+
+    def _act(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        scope_id: str,
+        event_callback: AgentEventCallback | None = None,
+    ) -> dict[str, Any]:
+        if tool_name == "knowledge_search":
+            return self._query_medical_knowledge(str(arguments.get("query", "")))
+        if tool_name == "calculate_risk":
+            if self._risk_predictor is None:
+                from agent.risk_model import predict_patient_risk
+
+                predictor = predict_patient_risk
+            else:
+                predictor = self._risk_predictor
+            return predictor(scope_id, callback=event_callback)
+        if tool_name == "get_patient_current_symptoms":
+            if self._clinical_context_provider is not None:
+                return self._clinical_context_provider(scope_id)
+            from services.clinical_context import get_patient_clinical_context
+
+            return get_patient_clinical_context(
+                scope_id,
+                progress_callback=event_callback,
+            )
+        return {"error": f"未知或未启用的工具：{tool_name}", "sources": []}
+
+    @staticmethod
+    def _final_answer_instruction(has_risk_prediction: bool) -> str:
+        instruction = (
+            "工具调用已经完成。现在不再调用工具，只基于以上 Observation 直接回答用户问题。"
+            "不要输出 <think>、Reason、Act、Observation 或工具过程。"
+        )
+        if has_risk_prediction:
+            return (
+                instruction
+                + "忠实保留 calculate_risk 的预测标签、时间窗、证据支持度和解释；"
+                "结尾只需用一句话说明预测结果需结合临床资料复核。"
+            )
+        return (
+            instruction
+            + "只输出用户要求的临床内容；不得提及未调用 calculate_risk，"
+            "不得追加数据来源边界、未来事件排除说明、继续提问邀请或通用免责声明。"
+        )
+
+    def _stream_final_answer(
+        self,
+        client: Any,
+        messages: list[dict[str, Any]],
+        callback: AgentEventCallback | None,
+        has_risk_prediction: bool,
+    ) -> str:
+        response = client.chat.completions.create(
+            model=self.settings.model,
+            messages=[
+                *messages,
+                {
+                    "role": "user",
+                    "content": self._final_answer_instruction(has_risk_prediction),
+                },
+            ],
+            temperature=0.1,
+            stream=True,
+            extra_body={"enable_thinking": False},
+        )
+
+        # Test doubles and a few compatible gateways may ignore stream=True.
+        if hasattr(response, "choices"):
+            content = str(response.choices[0].message.content or "").strip()
+            if content:
+                _emit(callback, {"type": "final_delta", "delta": content})
+            return content
+
+        chunks: list[str] = []
+        for chunk in response:
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                continue
+            delta = getattr(choices[0], "delta", None)
+            content = getattr(delta, "content", "") if delta is not None else ""
+            if not content:
+                continue
+            text = str(content)
+            chunks.append(text)
+            _emit(callback, {"type": "final_delta", "delta": text})
+        return "".join(chunks).strip()
+
     def run(
         self,
         scope_id: str,
         question: str,
         history: list[dict[str, Any]] | None = None,
+        event_callback: AgentEventCallback | None = None,
     ) -> dict[str, Any]:
-        forced_tool = _explicit_tool_request(question)
-        if forced_tool:
-            return _run_single_tool(scope_id, question, forced_tool)
-
+        normalized_question = str(question or "").strip()
+        if not normalized_question:
+            return _error_response("问题为空")
         if not self.settings.is_configured:
-            return _offline_response(scope_id, question, "尚未配置百炼 API Key")
+            return _error_response("尚未配置百炼 API Key，无法执行 Reason 步骤")
 
         messages: list[dict[str, Any]] = [{"role": "system", "content": SYSTEM_PROMPT}]
         for item in (history or [])[-8:]:
-            role, text = item.get("role"), item.get("content")
-            if role in {"user", "assistant"} and isinstance(text, str) and text.strip():
-                messages.append({"role": role, "content": text[:6000]})
-        scope_text = (
-            "全部脱敏数据库样本（队列视角）"
+            role = item.get("role")
+            content = item.get("content")
+            if role in {"user", "assistant"} and isinstance(content, str) and content.strip():
+                messages.append({"role": role, "content": content[:6000]})
+
+        scope_description = (
+            "全部脱敏数据库样本"
             if scope_id == COHORT_SCOPE_ID
-            else f"脱敏展示编号 {scope_id}"
+            else f"前端当前选择的脱敏展示编号 {scope_id}"
         )
         messages.append(
-            {"role": "user", "content": f"当前范围：{scope_text}\n用户问题：{question}"}
+            {
+                "role": "user",
+                "content": f"当前查询范围：{scope_description}\n用户问题：{normalized_question}",
+            }
         )
 
         trace: list[dict[str, str]] = []
+        react_steps: list[dict[str, Any]] = []
+        observations: list[dict[str, Any]] = []
         sources: set[str] = set()
-        tool_results: list[dict[str, Any]] = []
+        started_at = time.monotonic()
+        risk_required = scope_id != COHORT_SCOPE_ID and _requires_risk_prediction(
+            normalized_question
+        )
+        context_required = scope_id != COHORT_SCOPE_ID
+
         try:
             client = self._get_client()
-            for _ in range(self.settings.max_iterations):
+
+            def finalize(
+                iteration: int,
+                precomputed_answer: str = "",
+            ) -> dict[str, Any]:
+                completed_tools = {
+                    item["tool"]
+                    for item in observations
+                    if not item.get("result", {}).get("error")
+                }
+                final_title = _final_step_title(normalized_question, risk_required)
+                final_summary = _final_synthesis_summary(
+                    observations,
+                    normalized_question,
+                )
+                react_steps.append(
+                    {
+                        "phase": "Final",
+                        "iteration": iteration,
+                        "title": final_title,
+                        "summary": final_summary,
+                    }
+                )
+                _emit(
+                    event_callback,
+                    {
+                        "type": "phase",
+                        "phase": "Final",
+                        "iteration": iteration,
+                        "title": final_title,
+                        "detail": final_summary,
+                    },
+                )
+
+                final_answer = precomputed_answer.strip()
+                if final_answer:
+                    _emit(
+                        event_callback,
+                        {"type": "final_delta", "delta": final_answer},
+                    )
+                else:
+                    final_answer = self._stream_final_answer(
+                        client,
+                        messages,
+                        event_callback,
+                        "calculate_risk" in completed_tools,
+                    )
+                if not final_answer:
+                    return _error_response("模型没有返回最终回答", trace)
+
+                duration_seconds = round(time.monotonic() - started_at, 2)
+                risk_runs = [
+                    item["result"]
+                    for item in observations
+                    if item["tool"] == "calculate_risk"
+                    and item.get("result", {}).get("prediction")
+                ]
+                result_payload = {
+                    "content": final_answer,
+                    "sources": sorted(source for source in sources if source),
+                    "simulated": False,
+                    "mode": "bailian-react",
+                    "model": self.settings.model,
+                    "knowledge_model": self.knowledge_model,
+                    "trace": trace,
+                    "react_steps": react_steps,
+                    "reasoning": {
+                        "duration_seconds": duration_seconds,
+                        "trace": trace,
+                        "risk_runs": risk_runs,
+                    },
+                    "task_drafts": [],
+                    "validation": {
+                        "status": "completed-after-observation",
+                        "observation_count": len(observations),
+                        "problems": [],
+                    },
+                }
+                _emit(
+                    event_callback,
+                    {
+                        "type": "complete",
+                        "duration_seconds": duration_seconds,
+                        "trace": trace,
+                    },
+                )
+                return result_payload
+
+            for iteration in range(1, self.settings.max_iterations + 1):
+                reason_title, reason_detail = _question_analysis_summary(
+                    normalized_question,
+                    risk_required,
+                    iteration,
+                )
+                _emit(
+                    event_callback,
+                    {
+                        "type": "phase",
+                        "phase": "Reason",
+                        "iteration": iteration,
+                        "title": reason_title,
+                        "detail": reason_detail,
+                    },
+                )
+                react_steps.append(
+                    {
+                        "phase": "Reason",
+                        "iteration": iteration,
+                        "title": reason_title,
+                        "summary": reason_detail,
+                    }
+                )
                 completion = client.chat.completions.create(
                     model=self.settings.model,
                     messages=messages,
-                    tools=TOOL_SCHEMAS,
+                    tools=REACT_TOOL_SCHEMAS,
                     tool_choice="auto",
                     temperature=0.1,
+                    extra_body={"enable_thinking": False},
                 )
                 assistant = completion.choices[0].message
-                calls = assistant.tool_calls or []
-                if not calls:
-                    text = (assistant.content or "").strip()
-                    if not text:
-                        return _offline_response(scope_id, question, "模型未返回有效文本")
-                    grounding_problems = _validate_grounding(text, tool_results, question)
-                    if grounding_problems:
-                        reason = "；".join(grounding_problems)
-                        fallback = _offline_response(
-                            scope_id,
-                            question,
-                            f"百炼回答未通过证据校验（{reason}），已自动改用确定性 Tool 摘要",
+                tool_calls = assistant.tool_calls or []
+
+                if not tool_calls:
+                    if not observations:
+                        messages.append(
+                            {"role": "assistant", "content": assistant.content or ""}
                         )
-                        fallback["validation"] = {
-                            "status": "blocked-and-fallback",
-                            "problems": grounding_problems,
-                        }
-                        return fallback
-                    if "仅供回顾性数据复核，不构成预测、诊断或医嘱" not in text:
-                        text += "\n\n> 仅供回顾性数据复核，不构成预测、诊断或医嘱。"
-                    return {
-                        "content": text,
-                        "sources": sorted(source for source in sources if source),
-                        "simulated": False,
-                        "mode": "bailian-react",
-                        "model": self.settings.model,
-                        "trace": trace,
-                        "task_drafts": [],
-                        "validation": {"status": "passed", "problems": []},
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": "尚未获得任何 Observation。请先调用相关工具，再生成最终回答。",
+                            }
+                        )
+                        continue
+
+                    completed_tools = {
+                        item["tool"]
+                        for item in observations
+                        if not item.get("result", {}).get("error")
                     }
+                    if context_required and "get_patient_current_symptoms" not in completed_tools:
+                        messages.append(
+                            {"role": "assistant", "content": assistant.content or ""}
+                        )
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "尚未获得当前患者预测截点前的临床事实。"
+                                    "请先调用 get_patient_current_symptoms。"
+                                ),
+                            }
+                        )
+                        continue
+                    if risk_required and "calculate_risk" not in completed_tools:
+                        messages.append(
+                            {"role": "assistant", "content": assistant.content or ""}
+                        )
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "该问题需要心脏破裂预测指标，但尚未获得 calculate_risk 的有效 Observation。"
+                                    "请先调用 calculate_risk。"
+                                ),
+                            }
+                        )
+                        continue
+
+                    return finalize(iteration, str(assistant.content or ""))
 
                 messages.append(
                     {
                         "role": "assistant",
                         "content": assistant.content or "",
-                        "tool_calls": [
-                            call.model_dump(exclude_none=True) for call in calls
-                        ],
+                        "tool_calls": [_tool_call_payload(call) for call in tool_calls],
                     }
                 )
-                for call in calls:
-                    try:
-                        arguments = json.loads(call.function.arguments or "{}")
-                    except json.JSONDecodeError:
-                        arguments = {}
-                    result = execute_tool(call.function.name, arguments, scope_id)
-                    tool_results.append({"tool": call.function.name, "result": result})
+
+                ordered_calls = sorted(
+                    tool_calls,
+                    key=lambda call: {
+                        "get_patient_current_symptoms": 0,
+                        "calculate_risk": 1,
+                        "knowledge_search": 2,
+                    }.get(str(call.function.name), 3),
+                )
+                for call in ordered_calls:
+                    tool_name = str(call.function.name)
+                    arguments = _parse_arguments(call.function.arguments)
+                    cached_result = next(
+                        (
+                            item["result"]
+                            for item in observations
+                            if item["tool"] == tool_name
+                            and (
+                                tool_name == "knowledge_search"
+                                or not item.get("result", {}).get("error")
+                            )
+                        ),
+                        None,
+                    )
+                    if tool_name in {
+                        "get_patient_current_symptoms",
+                        "calculate_risk",
+                        "knowledge_search",
+                    } and cached_result is not None:
+                        messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": call.id,
+                                "content": json.dumps(
+                                    _model_visible_result(tool_name, cached_result),
+                                    ensure_ascii=False,
+                                    default=str,
+                                ),
+                            }
+                        )
+                        continue
+                    react_steps.append(
+                        {
+                            "phase": "Act",
+                            "iteration": iteration,
+                            "tool": tool_name,
+                        }
+                    )
+                    _emit(
+                        event_callback,
+                        {
+                            "type": "phase",
+                            "phase": "Act",
+                            "iteration": iteration,
+                            "tool": tool_name,
+                            "title": "执行临床资料核对",
+                            "detail": _action_summary(tool_name),
+                        },
+                    )
+                    result = self._act(
+                        tool_name,
+                        arguments,
+                        scope_id,
+                        event_callback=event_callback,
+                    )
+                    observations.append({"tool": tool_name, "result": result})
                     sources.update(result.get("sources", []))
+                    summary = _observation_summary(tool_name, result)
+                    status = "error" if result.get("error") else "success"
                     trace.append(
                         {
-                            "tool": call.function.name,
-                            "status": "error" if result.get("error") else "success",
-                            "observation": _short_observation(call.function.name, result),
+                            "tool": tool_name,
+                            "status": status,
+                            "observation": summary,
+                        }
+                    )
+                    _emit(
+                        event_callback,
+                        {
+                            "type": "phase",
+                            "phase": "Observation",
+                            "iteration": iteration,
+                            "tool": tool_name,
+                            "status": status,
+                            "label": summary,
+                        },
+                    )
+                    react_steps.append(
+                        {
+                            "phase": "Observation",
+                            "iteration": iteration,
+                            "tool": tool_name,
+                            "status": status,
+                            "summary": summary,
                         }
                     )
                     messages.append(
                         {
                             "role": "tool",
                             "tool_call_id": call.id,
-                            "content": json.dumps(result, ensure_ascii=False, default=str),
+                            "content": json.dumps(
+                                _model_visible_result(tool_name, result),
+                                ensure_ascii=False,
+                                default=str,
+                            ),
                         }
                     )
-            return _offline_response(scope_id, question, "工具调用达到迭代上限")
-        except Exception as exc:
-            return _offline_response(
-                scope_id,
-                question,
-                f"百炼调用暂不可用（{type(exc).__name__}）",
+
+                completed_tools = {
+                    item["tool"]
+                    for item in observations
+                    if not item.get("result", {}).get("error")
+                }
+                requirements_met = (
+                    (
+                        not context_required
+                        or "get_patient_current_symptoms" in completed_tools
+                    )
+                    and (not risk_required or "calculate_risk" in completed_tools)
+                )
+                if requirements_met:
+                    return finalize(iteration)
+
+            return _error_response(
+                f"达到最大 ReAct 循环次数 {self.settings.max_iterations}，仍未形成最终回答",
+                trace,
             )
+        except Exception as exc:
+            return _error_response(f"ReAct 调用失败：{type(exc).__name__}", trace)

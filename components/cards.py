@@ -23,7 +23,7 @@ def render_kpi_card(label: str, value: str | int, delta: str, icon: str, color: 
 
 def risk_badge(level: str) -> str:
     level = level if level in RISK_LABELS else "MEDIUM"
-    return f'<span class="risk-badge risk-{level}">{level} · {RISK_LABELS[level]}</span>'
+    return f'<span class="risk-badge risk-{level}">{RISK_LABELS[level]}</span>'
 
 
 def status_badge(status: str) -> str:
@@ -45,7 +45,7 @@ def render_review_hero(review: dict) -> None:
     st.markdown(
         f"""
         <div class="risk-hero">
-          <div class="risk-eyebrow">DATA REVIEW PRIORITY · NOT A PREDICTION</div>
+          <div class="risk-eyebrow">结构化资料复核 · 非模型预测</div>
           <div class="risk-level">{risk_badge(review['level'])}</div>
           <div class="risk-score">{review['signal_count']}<span style="font-size:14px;font-weight:600"> 个复核信号</span></div>
           <div class="risk-meta">回顾性标签：{label_text} · {html.escape(review['basis'])}</div>

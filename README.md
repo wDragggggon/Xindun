@@ -1,4 +1,4 @@
-# 心盾智警 Streamlit 前端
+# 智能心盾
 
 面向急性心肌梗死患者的心脏破裂回顾性数据复核与临床协作演示平台。
 
@@ -36,16 +36,17 @@ PATIENT_DB_PATH = "patient_data.db"
 APP_ACCESS_PASSWORD = "设置教师或项目组共享的访问密码"
 ~~~
 
-## ReAct 临床智能体
+## 临床辅助研判
 
-智能体采用“一个 ReAct Agent + 四个只读工具”的精简架构，支持全队列和单患者两种范围：
+辅助诊断模块通过三项只读能力核对事实与生成预测：
 
-- get_patient_timeline：读取单患者相对时间轴
-- extract_clinical_features：读取单患者重点结构化特征；全队列模式返回分组统计与特征覆盖
-- calculate_risk：读取透明数据复核优先级；全队列模式返回结局分布与重点记录，不生成预测概率
-- knowledge_search：检索本地审核知识和安全边界
+- get_patient_current_symptoms：只使用当前预测截点前的记录，按近0～1天、2天前、3～14天前三个过去观察窗整理症状、生命体征、检验、影像、再灌注和病程变化
+- calculate_risk：使用同一份截点前临床上下文，调用本机心脏破裂预测模型
+- knowledge_search：在存在不确定医学知识时获取通用知识说明
 
-未配置百炼 API Key 时，页面使用本地确定性工具；配置后切换到百炼 ReAct。无论是否连接模型，原始直接标识和自由文本都不会进入模型上下文。
+宽表数据会先按位置拆分为事件流；时间、项目、数值和单位数量不一致时会标记为 `alignment_mismatch`，不猜测配对关系。确定性去重后可使用 `qwen3.7-plus` 压缩冗余文本；压缩请求默认最多等待12秒且不自动重试，超时或结果未通过证据编号和数字校验时立即回退到固定模板。
+
+原始 regno、admno、绝对日期、回顾性标签和预测截点后结局不会进入模型上下文。启用百炼压缩时，脱敏后的截点前临床文本会发送给百炼模型；未配置或调用失败时只使用本地确定性规则。
 
 ## 启动
 
@@ -65,7 +66,11 @@ python -m streamlit run app.py
 ~~~toml
 DASHSCOPE_API_KEY = "sk-替换为你的真实Key"
 BAILIAN_COMPATIBLE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-BAILIAN_MODEL = "qwen-plus"
+BAILIAN_MODEL = "qwen3.7-plus"
+BAILIAN_CONTEXT_MODEL = "qwen3.7-plus"
+CLINICAL_CONTEXT_LLM_ENABLED = "1"
+CLINICAL_CONTEXT_TIMEOUT_SECONDS = "12"
+KNOWLEDGE_TIMEOUT_SECONDS = "15"
 PATIENT_ID_SALT = "替换为随机长字符串"
 PATIENT_DB_PATH = "patient_data.db"
 APP_ACCESS_PASSWORD = "替换为强访问密码"

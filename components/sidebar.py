@@ -2,63 +2,50 @@ from __future__ import annotations
 
 import streamlit as st
 
-from config import PAGE_OPTIONS
-from services.data_api import get_data_status
+from config import APP_NAME, PAGE_OPTIONS
 
 
-NAV_LABELS = {
-    "科室驾驶舱": "▦  科室驾驶舱",
-    "患者工作台": "◫  患者工作台",
-    "临床智能体": "✦  临床智能体",
-    "预警中心": "△  预警中心",
-    "病例回放": "▶  病例回放",
-}
+def render_navigation() -> str:
+    pending = st.session_state.pop("pending_page", None)
+    if pending in PAGE_OPTIONS:
+        st.session_state.active_page = pending
 
+    current = st.session_state.get("active_page", PAGE_OPTIONS[0])
+    if current not in PAGE_OPTIONS:
+        current = PAGE_OPTIONS[0]
+        st.session_state.active_page = current
 
-def _set_navigation(page_name: str) -> None:
-    st.session_state.active_page = page_name
+    if st.session_state.get("top_nav_page") not in PAGE_OPTIONS or pending in PAGE_OPTIONS:
+        st.session_state.top_nav_page = current
 
-
-def render_sidebar() -> str:
-    data_status = get_data_status()
-    with st.sidebar:
-        st.markdown(
-            """
-            <div class="brand-wrap">
-              <div class="brand-mark">心</div>
-              <div class="brand-name">心盾智警</div>
-              <div class="brand-en">CARDIAC RUPTURE<br>EARLY WARNING SYSTEM</div>
-            </div>
-            <div class="side-section">CLINICAL WORKSPACE</div>
-            """,
-            unsafe_allow_html=True,
+    with st.container(key="top_navigation"):
+        brand_col, navigation_col = st.columns(
+            [1, 5],
+            gap="small",
+            vertical_alignment="center",
         )
-        pending = st.session_state.pop("pending_page", None)
-        if pending in NAV_LABELS:
-            st.session_state.active_page = pending
-        current = st.session_state.get("active_page", PAGE_OPTIONS[0])
-        if current not in PAGE_OPTIONS:
-            current = PAGE_OPTIONS[0]
-            st.session_state.active_page = current
-        for page_name in PAGE_OPTIONS:
-            st.button(
-                NAV_LABELS[page_name],
-                key=f"nav_{page_name}",
-                type="primary" if page_name == current else "secondary",
-                width="stretch",
-                on_click=_set_navigation,
-                args=(page_name,),
+        with brand_col:
+            st.markdown(
+                f"""
+                <div class="top-brand-wrap">
+                  <div class="brand-mark">心</div>
+                  <div>
+                    <div class="top-brand-name">{APP_NAME}</div>
+                    <div class="top-brand-sub">心脏破裂风险辅助评估</div>
+                  </div>
+                </div>
+                """,
+                unsafe_allow_html=True,
             )
-        selected = current
-        st.markdown(
-            f"""
-            <div class="side-status">
-              <div class="side-status-row"><span><i class="status-dot"></i>System Status</span><strong>Online</strong></div>
-              <div class="side-status-row"><span>Data Source</span><strong>SQLite Live</strong></div>
-              <div class="side-status-row"><span>Encounters</span><strong>{data_status['total']:,}</strong></div>
-              <div class="side-status-row"><span>Backend</span><strong>Read-only</strong></div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
+        with navigation_col:
+            selected = st.segmented_control(
+                "主导航",
+                PAGE_OPTIONS,
+                required=True,
+                label_visibility="collapsed",
+                key="top_nav_page",
+                width="stretch",
+            )
+
+    st.session_state.active_page = selected
     return selected

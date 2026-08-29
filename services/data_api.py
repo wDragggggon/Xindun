@@ -19,7 +19,7 @@ from services.database import (
 )
 
 
-SOURCE_NAME = "SQLite patient_data.db"
+SOURCE_NAME = "院内结构化数据"
 COHORT_LABELS = {1: "心脏破裂组", 0: "非破裂组"}
 IMPORTANT_LABS = (
     ("心肌肌钙蛋白", ("肌钙蛋白", "TnI", "TnT")),
@@ -335,7 +335,7 @@ def _row_to_summary(table: str, row: dict[str, Any]) -> dict[str, Any]:
         "factors": factors[:4],
         "missing_count": len(missing),
         "lvef": ef,
-        "updated_at": "数据库实时读取",
+        "updated_at": "最新数据",
         "status": status,
         "owner": "未分配",
         "_priority": (100 if label == 1 else 0) + len(signals) * 10 - len(missing),
@@ -795,7 +795,7 @@ def _get_patient_detail_cached(
                     else "该关键特征在当前结构化记录中不可用。"
                 ),
                 "time": "当前数据窗口",
-                "source": "Data Gap",
+                "source": "资料待核对",
             }
         )
     return {
@@ -816,7 +816,7 @@ def _get_patient_detail_cached(
             "signal_count": summary["signal_count"],
             "cohort_label": summary["cohort_label"],
             "cohort_group": summary["cohort_group"],
-            "updated_at": "数据库实时读取",
+            "updated_at": "最新数据",
             "alert": summary["status"],
             "basis": "回顾性标签 + 结构化特征规则",
             "probability": None,
@@ -861,9 +861,9 @@ def _build_timeline(
             )
         )
 
-    add("首页入院时间", "Admission", "入院记录进入窗口", summary["diagnosis"], "入院信息")
-    add("急诊-就诊时间", "Admission", "急诊就诊记录", _first(row, ("急诊-主诊断名称", "急诊-主要就诊原因"), 120) or "急诊结构化记录可用", "急诊记录")
-    add("检查日期", "Medical Record", "检查结果记录", _first(row, ("检查名称", "检查结果"), 120) or "检查记录可用", "检查记录")
+    add("首页入院时间", "入院记录", "入院记录进入窗口", summary["diagnosis"], "入院信息")
+    add("急诊-就诊时间", "入院记录", "急诊就诊记录", _first(row, ("急诊-主诊断名称", "急诊-主要就诊原因"), 120) or "急诊结构化记录可用", "急诊记录")
+    add("检查日期", "病历记录", "检查结果记录", _first(row, ("检查名称", "检查结果"), 120) or "检查记录可用", "检查记录")
     echo_time = row.get("超声-检查时间")
     echo_lvef = _single_number(row.get("超声-射血分数"))
     echo_pairing_reliable = (
@@ -873,22 +873,22 @@ def _build_timeline(
         and not _has_multiple_values(row.get("超声-射血分数"))
     )
     if echo_pairing_reliable:
-        add("超声-检查时间", "Echo", "超声检查记录", f"LVEF：{_format_number(echo_lvef)}%", "超声")
+        add("超声-检查时间", "心脏超声", "超声检查记录", f"LVEF：{_format_number(echo_lvef)}%", "超声")
     elif _clean_text(echo_time) or _clean_text(row.get("超声-射血分数")):
         candidates.append(
             (
                 None,
                 {
                     "time": "15天窗口内",
-                    "type": "Data Gap",
+                    "type": "资料待核对",
                     "title": "超声记录（LVEF待核对）",
                     "summary": "存在超声时间或 LVEF 记录，但多项结果与检查时点无法可靠配对。",
-                    "source": "超声 / Data Gap",
+                    "source": "超声 / 资料待核对",
                 },
             )
         )
-    add("介入-手术日期", "PCI", "介入手术记录", _first(row, ("介入-手术名称", "介入-结论"), 120) or "介入记录可用", "介入手术")
-    add("诊断时间", "Medical Record", "诊断记录", _first(row, ("诊断名称",), 120) or summary["diagnosis"], "诊断记录")
+    add("介入-手术日期", "介入治疗", "介入手术记录", _first(row, ("介入-手术名称", "介入-结论"), 120) or "介入记录可用", "介入手术")
+    add("诊断时间", "病历记录", "诊断记录", _first(row, ("诊断名称",), 120) or summary["diagnosis"], "诊断记录")
     paired_vitals = [item for item in vitals if item.get("pairing_status") == "paired"]
     if paired_vitals:
         candidates.append(
@@ -896,7 +896,7 @@ def _build_timeline(
                 _parse_datetime(row.get("测量时间")),
                 {
                     "time": _relative_time(row.get("测量时间"), cutoff),
-                    "type": "Vital Sign",
+                    "type": "生命体征",
                     "title": "生命体征结构化记录",
                     "summary": "；".join(f"{item['item']} {item['value']}" for item in paired_vitals[:4]),
                     "source": "护理测量",
@@ -909,11 +909,11 @@ def _build_timeline(
                 None,
                 {
                     "time": "15天窗口内",
-                    "type": "Data Gap",
+                    "type": "资料待核对",
                     "title": "生命体征项目记录（数值待核对）",
                     "summary": "可见项目：" + "、".join(item["item"] for item in vitals[:6])
                     + "；名称、数值与时间无法可靠配对。",
-                    "source": "护理测量 / Data Gap",
+                    "source": "护理测量 / 资料待核对",
                 },
             )
         )
@@ -924,7 +924,7 @@ def _build_timeline(
                 _parse_datetime(row.get("采集时间")),
                 {
                     "time": paired_labs[0]["time"],
-                    "type": "Laboratory",
+                    "type": "检验结果",
                     "title": "关键检验结果记录",
                     "summary": "；".join(
                         f"{item['display_name']} {item['value']} {item['unit']}".strip()
@@ -940,11 +940,11 @@ def _build_timeline(
                 None,
                 {
                     "time": "15天窗口内",
-                    "type": "Data Gap",
+                    "type": "资料待核对",
                     "title": "关键检验项目记录（结果待核对）",
                     "summary": "可见项目：" + "、".join(item["display_name"] for item in labs[:6])
                     + "；项目、结果、单位与采集时间无法可靠配对。",
-                    "source": "检验结果 / Data Gap",
+                    "source": "检验结果 / 资料待核对",
                 },
             )
         )
@@ -963,6 +963,120 @@ def _build_timeline(
 
 def get_patient_timeline(patient_id: str) -> list[dict[str, Any]]:
     return get_patient_detail(patient_id)["timeline"]
+
+
+def get_patient_prediction_context(patient_id: str) -> dict[str, Any]:
+    """Build a deidentified, pre-cutoff model input without retrospective labels."""
+    location = resolve_display_id(patient_id)
+    if not location:
+        raise KeyError(f"未找到展示编号 {patient_id}")
+    table, rowid = location
+    row = _load_row(table, rowid)
+    if row is None:
+        raise KeyError(f"数据库记录已不存在：{patient_id}")
+
+    detail = get_patient_detail(patient_id)
+    profile = detail["profile"]
+    sections: list[tuple[str, list[str]]] = []
+
+    basic = [
+        f"年龄：{profile.get('age', '未知')}",
+        f"性别：{profile.get('gender', '未知')}",
+        f"来源科室：{profile.get('ward', '未知')}",
+        f"主要诊断：{profile.get('diagnosis', '未知')}",
+    ]
+    sections.append(("基本资料", basic))
+
+    symptom_columns = (
+        "门诊-主诉",
+        "门诊-现病史",
+        "主诉",
+        "现病史",
+        "急诊-主要就诊原因",
+        "门诊-体格检查",
+        "体格检查(生命体征、一般情况)",
+        "诊断依据",
+    )
+    symptoms: list[str] = []
+    seen_symptoms: set[str] = set()
+    for column in symptom_columns:
+        value = _clean_text(row.get(column), limit=600)
+        if value and value not in seen_symptoms:
+            seen_symptoms.add(value)
+            symptoms.append(f"{column}：{value}")
+    if symptoms:
+        sections.append(("症状与体格检查", symptoms[:10]))
+
+    events = [
+        f"{item.get('time', '预测截点前')}｜{item.get('title', '临床记录')}：{item.get('summary', '—')}"
+        for item in detail.get("timeline", [])
+        if item.get("summary")
+    ]
+    if events:
+        sections.append(("相对病程时间轴", events[:12]))
+
+    observations: list[str] = []
+    for category in ("vitals", "laboratory"):
+        for item in detail.get("observations", {}).get(category, []):
+            if item.get("pairing_status") != "paired":
+                continue
+            name = item.get("display_name") or item.get("item") or "检查项目"
+            value = str(item.get("value") or "").strip()
+            unit = str(item.get("unit") or "").strip()
+            flag = str(item.get("flag") or "").strip()
+            time_label = str(item.get("time") or "预测截点前").strip()
+            if value:
+                suffix = f"，标记：{flag}" if flag else ""
+                observations.append(
+                    f"{time_label}｜{name}：{value} {unit}".strip() + suffix
+                )
+    if observations:
+        sections.append(("生命体征与检验", observations[:20]))
+
+    echo_rows: list[str] = []
+    for column in ("超声-超声描述", "超声-超声提示"):
+        value = _clean_text(row.get(column), limit=600)
+        if value:
+            echo_rows.append(f"{column}：{value}")
+    lvef = _single_number(row.get("超声-射血分数"))
+    if lvef is not None:
+        echo_rows.insert(0, f"LVEF：{_format_number(lvef)}%")
+    if echo_rows:
+        sections.append(("心脏超声", echo_rows[:6]))
+
+    gaps = [
+        str(item.get("title") or "").strip()
+        for item in detail.get("evidence", {}).get("missing", [])
+        if str(item.get("title") or "").strip()
+    ]
+    if gaps:
+        sections.append(("资料缺口（未知，不能视为阴性）", gaps[:8]))
+
+    text_lines = [
+        "以下资料均来自预测截点前的脱敏结构化记录。",
+        "数据库回顾性标签、病例分组和预测截点后的结局未提供给模型。",
+    ]
+    for title, rows in sections:
+        text_lines.append(f"\n【{title}】")
+        text_lines.extend(f"- {item}" for item in rows)
+
+    return {
+        "patient_id": patient_id,
+        "clinical_text": "\n".join(text_lines).strip(),
+        "section_count": len(sections),
+        "included_sections": [title for title, _ in sections],
+        "excluded_fields": [
+            "label",
+            "cohort_label",
+            "cohort_group",
+            "回顾性病例分组",
+            "预测截点后结局",
+            "原始患者标识",
+            "绝对日期",
+        ],
+        "privacy_notice": "仅向本机垂直模型发送脱敏的预测截点前资料。",
+        "sources": [SOURCE_NAME, "预测截点前结构化字段"],
+    }
 
 
 def get_patient_review(patient_id: str) -> dict[str, Any]:
@@ -1121,10 +1235,20 @@ def get_case_replay(patient_id: str) -> dict[str, Any]:
     return {"patient_id": patient_id, "detail": detail, "snapshots": snapshots}
 
 
-def ask_agent(scope_id: str, question: str, history: list[dict] | None = None) -> dict[str, Any]:
+def ask_agent(
+    scope_id: str,
+    question: str,
+    history: list[dict] | None = None,
+    event_callback: Any | None = None,
+) -> dict[str, Any]:
     from agent.react_agent import ClinicalReActAgent
 
-    return ClinicalReActAgent().run(scope_id, question, history=history)
+    return ClinicalReActAgent().run(
+        scope_id,
+        question,
+        history=history,
+        event_callback=event_callback,
+    )
 
 
 def get_data_status() -> dict[str, object]:

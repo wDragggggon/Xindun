@@ -20,7 +20,7 @@ def _reset_replay(key: str) -> None:
 
 
 def render() -> None:
-    render_header("病例回放", "依据数据库实际时间字段重建15天窗口；不生成虚构风险曲线")
+    render_header("病程回顾")
     lookup_col, lookup_action = st.columns([4, 1], vertical_alignment="bottom")
     lookup_id = lookup_col.text_input(
         "按展示编号载入破裂组病例",
@@ -31,7 +31,7 @@ def render() -> None:
         try:
             lookup_patient = get_patient_summary(lookup_id.strip().upper())
             if lookup_patient["cohort_label"] != 1:
-                st.error("病例回放当前仅支持回顾性心脏破裂组记录。")
+                st.error("病程回顾当前仅支持回顾性心脏破裂组记录。")
             else:
                 st.session_state.selected_patient_id = lookup_patient["patient_id"]
         except (KeyError, ValueError):
@@ -80,7 +80,7 @@ def render() -> None:
     replay = get_case_replay(selected)
     snapshots = replay["snapshots"]
     if not snapshots:
-        st.warning("该患者没有可用于病例回放的结构化快照。", icon=":material/event_busy:")
+        st.warning("该患者没有可用于病程回顾的结构化快照。", icon=":material/event_busy:")
         return
 
     key = f"replay_step_{selected}"
@@ -121,14 +121,14 @@ def render() -> None:
         )
         reset_col.button("重置", width="stretch", on_click=_reset_replay, args=(key,))
         meta_col.caption(
-            f"当前相对时间 {snapshot['time']} · 已载入 {len(snapshot['visible_events'])} 个数据库事件"
+            f"当前相对时间 {snapshot['time']} · 已载入 {len(snapshot['visible_events'])} 个事件"
         )
 
-    section_header("当前回放状态", "Point-in-time database view")
+    section_header("当前病程状态")
     state_col, action_col = st.columns([1.7, 1], vertical_alignment="center")
     with state_col:
         st.markdown(
-            f"<div class='info-box'><div class='risk-eyebrow' style='color:#71869A'>CURRENT SNAPSHOT</div>"
+            f"<div class='info-box'><div class='risk-eyebrow' style='color:#71869A'>当前快照</div>"
             f"<div style='font-size:28px;font-weight:800;margin:.45rem 0'>{snapshot['visible_event_count']} 个可见事件</div>"
             f"<div>{status_badge('不计算时点风险')}</div>"
             f"<div style='font-size:12px;color:#4D657A;margin-top:.8rem'>{html.escape(snapshot['event'])}</div></div>",
@@ -136,18 +136,18 @@ def render() -> None:
         )
     with action_col:
         st.info("回顾性结局标签仅用于病例选择，不参与历史时点的风险或信号计算。")
-        if st.button("询问智能体如何解释", width="stretch"):
+        if st.button("进入辅助研判", width="stretch"):
             st.session_state.selected_patient_id = selected
             st.session_state.agent_scope_selector = selected
-            st.session_state.pending_page = "临床智能体"
+            st.session_state.pending_page = "辅助研判"
             st.rerun()
 
     timeline_col, evidence_col = st.columns([1.5, 1])
     with timeline_col:
-        section_header("截至当前时点的数据库事件", "未来事件保持隐藏")
+        section_header("截至当前时点的临床事件")
         render_timeline(snapshot["visible_events"], expandable=False)
     with evidence_col:
-        section_header("当前可见证据", "结构化字段摘要")
+        section_header("当前可见证据")
         evidence_items = [
             {"title": event["title"], "detail": event["summary"], "time": event["time"], "source": event["source"]}
             for event in snapshot["visible_events"]
@@ -157,8 +157,7 @@ def render() -> None:
             section_header("数据缺口")
             render_evidence_list(replay["detail"]["evidence"]["missing"], "missing")
     st.markdown(
-        "<div class='safe-note'>回放只使用数据库中已存在的相对时间和结构化摘要。"
-        "原始登记号、就诊号、绝对日期和自由文本不会进入前端。</div>",
+        "<div class='safe-note'>病程回顾仅展示已记录的相对时间和结构化摘要，并隐藏直接标识。</div>",
         unsafe_allow_html=True,
     )
 

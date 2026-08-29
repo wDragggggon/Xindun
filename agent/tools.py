@@ -40,198 +40,40 @@ LOCAL_KNOWLEDGE = [
         "id": "CR-KB-005",
         "keywords": ["破裂", "风险", "预测", "模型", "概率"],
         "title": "回顾性标签与预测结果的区别",
-        "content": "数据库 label 是回顾性队列结局，不是未来风险概率。当前系统未接入经过验证的预测模型。",
+        "content": (
+            "数据库 label 是回顾性队列结局，不是未来风险概率。"
+            "calculate_risk 调用的垂直模型输出14天预测标签、时间窗和证据支持度；"
+            "该结果仍需临床复核，不能替代诊断。"
+        ),
         "source": "本地审核知识条目 / CR-KB-005",
     },
 ]
 
 
-def get_patient_timeline(patient_id: str) -> dict[str, Any]:
-    """Read one deidentified patient's relative clinical timeline."""
+def get_patient_current_symptoms(patient_id: str) -> dict[str, Any]:
+    """Return pre-cutoff symptoms and clinical changes in three past observation windows."""
     if patient_id == COHORT_SCOPE_ID:
         return {
             "scope": COHORT_SCOPE_ID,
-            "window_days": 15,
-            "window_label": "15天窗口",
-            "event_count": 0,
-            "events": [],
-            "notice": "时间轴工具仅适用于单个患者；全队列问题请使用 calculate_risk 或 extract_clinical_features。",
-            "sources": [DATABASE_SOURCE],
+            "error": "当前症状工具仅支持前端当前选中的单个患者",
+            "sources": [],
         }
+    from services.clinical_context import get_patient_clinical_context
 
-    from services.data_api import get_patient_timeline as load_timeline
-
-    events = load_timeline(patient_id)
-    return {
-        "patient_id": patient_id,
-        "window_days": 15,
-        "window_label": "15天窗口",
-        "event_count": len(events),
-        "events": events,
-        "privacy_notice": "仅返回相对时间和脱敏结构化摘要。",
-        "sources": sorted({event.get("source", "") for event in events if event.get("source")}),
-    }
-
-
-def extract_clinical_features(patient_id: str, focus: str = "") -> dict[str, Any]:
-    """Extract structured features for one patient or summarize features for the full cohort."""
-    if patient_id == COHORT_SCOPE_ID:
-        from services.data_api import get_cohort_metrics, get_feature_coverage, get_patient_screen
-
-        metrics = get_cohort_metrics()
-        screening = get_patient_screen(focus or "综合复核", limit=10)
-        priority = screening["items"]
-        return {
-            "scope": COHORT_SCOPE_ID,
-            "cohort_features": {
-                "patient_count": metrics["total"],
-                "encounter_count": metrics["total"],
-                "record_unit": "就诊样本",
-                "outcome_distribution": {
-                    "break": metrics["break_count"],
-                    "nonbreak": metrics["nonbreak_count"],
-                },
-                "group_statistics": metrics["groups"],
-                "feature_coverage": get_feature_coverage(),
-                "priority_records": [
-                    {
-                        "patient_id": row["patient_id"],
-                        "age": row["age"],
-                        "gender": row["gender"],
-                        "diagnosis": row["diagnosis"],
-                        "cohort_group": row["cohort_group"],
-                        "signal_count": row["signal_count"],
-                        "factors": row["factors"],
-                        "missing_count": row["missing_count"],
-                    }
-                    for row in priority
-                ],
-                "screening": {
-                    "focus": screening["focus"],
-                    "mode": screening["mode"],
-                    "scanned_rows": screening["scanned_rows"],
-                    "matched_rows": screening["matched_rows"],
-                    "scanned_tables": screening["scanned_tables"],
-                    "ranking_complete": screening["ranking_complete"],
-                    "match_count_complete": screening["match_count_complete"],
-                    "ranking_rule": screening["ranking_rule"],
-                },
-            },
-            "notice": "队列统计来自全部数据库记录；重点记录按指定 focus 执行透明规则筛查，label 是回顾性结局。",
-            "sources": [
-                f"{DATABASE_SOURCE} / break_data",
-                f"{DATABASE_SOURCE} / nonbreak_data",
-                "结构化字段解析规则",
-            ],
-        }
-
-    from services.data_api import get_patient_detail
-
-    detail = get_patient_detail(patient_id)
-    pairing_issues = [
-        item["title"]
-        for item in detail["evidence"].get("missing", [])
-        if "无法可靠" in item.get("title", "")
-    ]
-    return {
-        "patient_id": patient_id,
-        "profile": detail["profile"],
-        "review": detail["review"],
-        "important_features": detail["important_features"][:12],
-        "features": detail["evidence"],
-        "latest_observations": {
-            "vitals": detail["observations"].get("vitals", [])[:12],
-            "laboratory": detail["observations"].get("laboratory", [])[:12],
-        },
-        "data_quality": {
-            "event_pairing_reliable": not pairing_issues,
-            "issues": pairing_issues,
-            "rule": (
-                "只有单项且元数据唯一时才配对名称、数值、单位和时间；"
-                "聚合集合不按列表位置猜测对应关系。"
-            ),
-        },
-        "privacy_notice": "原始 regno、admno、绝对日期与自由文本未提供给智能体。",
-        "sources": [DATABASE_SOURCE, "结构化字段解析规则"],
-    }
+    return get_patient_clinical_context(patient_id)
 
 
 def calculate_risk(patient_id: str, focus: str = "") -> dict[str, Any]:
-    """Read the transparent review-priority result; never invent a model probability."""
+    """Call the local cardiac-rupture model for one selected patient."""
     if patient_id == COHORT_SCOPE_ID:
-        from services.data_api import get_cohort_metrics, get_patient_screen
-
-        metrics = get_cohort_metrics()
-        screening = get_patient_screen(focus or "综合复核", limit=10)
-        priority = screening["items"]
         return {
             "scope": COHORT_SCOPE_ID,
-            "cohort": {
-                "patient_count": metrics["total"],
-                "encounter_count": metrics["total"],
-                "record_unit": "就诊样本",
-                "outcome_distribution": {
-                    "break": metrics["break_count"],
-                    "nonbreak": metrics["nonbreak_count"],
-                },
-                "break_rate": metrics["break_rate"],
-            },
-            "priority_records": [
-                {
-                    "patient_id": row["patient_id"],
-                    "cohort_group": row["cohort_group"],
-                    "diagnosis": row["diagnosis"],
-                    "review_level": row["risk_level"],
-                    "signal_count": row["signal_count"],
-                    "factors": row["factors"],
-                    "missing_count": row["missing_count"],
-                }
-                for row in priority
-            ],
-            "screening": {
-                "focus": screening["focus"],
-                "mode": screening["mode"],
-                "scanned_rows": screening["scanned_rows"],
-                "matched_rows": screening["matched_rows"],
-                "scanned_tables": screening["scanned_tables"],
-                "ranking_complete": screening["ranking_complete"],
-                "match_count_complete": screening["match_count_complete"],
-                "ranking_rule": screening["ranking_rule"],
-            },
-            "model_status": "No predictive model connected",
-            "probability": None,
-            "trend_available": False,
-            "notice": (
-                "结果是回顾性标签与透明特征规则生成的数据复核优先级，"
-                "不是模型预测概率；数据库没有连续风险分数。"
-            ),
-            "sources": [DATABASE_SOURCE, "结构化字段解析规则"],
+            "error": "calculate_risk 仅支持当前单个患者，不支持全队列批量预测",
+            "sources": [],
         }
+    from agent.risk_model import predict_patient_risk
 
-    from services.data_api import get_patient_review
-
-    review = get_patient_review(patient_id)
-    current = review["current"]
-    pairing_issues = [
-        item.get("title", "")
-        for item in review.get("missing", [])
-        if "无法可靠" in item.get("title", "")
-    ]
-    return {
-        "patient_id": patient_id,
-        "risk": current,
-        "signals": review["signals"],
-        "outcome_label": {
-            "value": current.get("cohort_label"),
-            "meaning": current.get("cohort_group"),
-            "not_equivalent_to": ["死亡结局", "预测风险", "风险概率"],
-        },
-        "data_quality_issues": pairing_issues,
-        "model_status": "No predictive model connected",
-        "probability": None,
-        "notice": "当前返回数据复核优先级，不是预测概率；大模型不会自行计算风险值。",
-        "sources": [DATABASE_SOURCE, "结构化字段解析规则"],
-    }
+    return predict_patient_risk(patient_id)
 
 
 def knowledge_search(query: str) -> dict[str, Any]:
@@ -276,8 +118,11 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
-            "name": "get_patient_timeline",
-            "description": "读取单个患者的相对临床时间轴和脱敏结构化事件。",
+            "name": "get_patient_current_symptoms",
+            "description": (
+                "读取当前患者预测截点前的症状、生命体征、检验、心脏影像、"
+                "再灌注与病程变化，并按近0～1天、2天前、3～14天前三个过去观察窗整理。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {"patient_id": _patient_parameter()},
@@ -289,24 +134,11 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
-            "name": "extract_clinical_features",
-            "description": "提取单患者结构化特征与数据缺口；在全队列范围返回分组统计、特征覆盖和重点记录。",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "patient_id": _patient_parameter(),
-                    "focus": _focus_parameter(),
-                },
-                "required": ["patient_id"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "calculate_risk",
-            "description": "读取透明数据复核优先级。当前无预测模型，因此不返回风险概率；全队列范围返回结局分布和重点记录。",
+            "description": (
+                "调用本机心脏破裂垂直模型，预测当前患者未来14天是否发生心脏破裂，"
+                "并返回时间窗、证据支持度、<think> 推理和 <answer> 最终答案。仅支持单患者。"
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -340,15 +172,13 @@ TOOL_SCHEMAS = [
 
 
 TOOL_FUNCTIONS: dict[str, Callable[..., dict[str, Any]]] = {
-    "get_patient_timeline": get_patient_timeline,
-    "extract_clinical_features": extract_clinical_features,
+    "get_patient_current_symptoms": get_patient_current_symptoms,
     "calculate_risk": calculate_risk,
     "knowledge_search": knowledge_search,
 }
 
 PATIENT_CONTEXT_TOOLS = {
-    "get_patient_timeline",
-    "extract_clinical_features",
+    "get_patient_current_symptoms",
     "calculate_risk",
 }
 

@@ -1,241 +1,203 @@
 from __future__ import annotations
 
-import html
-
 import pandas as pd
 import streamlit as st
 
-from components.cards import render_profile_strip, render_review_hero
-from components.charts import vital_snapshot_chart
+from components.cards import render_profile_strip
 from components.evidence import render_evidence_list
 from components.header import render_header, section_header
+from components.patient_navigation import (
+    consume_pending_patient_id,
+    navigate_to_patient_page,
+    normalize_patient_id,
+)
 from components.timeline import render_timeline
 from services.data_api import get_patient_detail, get_patient_summary, get_patients
 
 
-def _has_reliable_result(item: dict) -> bool:
-    value = str(item.get("value", "")).strip()
-    return item.get("pairing_status") != "unavailable" and value not in {"", "—"}
+def _patient_label(patient_id: str, patient_map: dict[str, dict]) -> str:
+    patient = patient_map[patient_id]
+    diagnosis = str(patient["diagnosis"])
+    if len(diagnosis) > 58:
+        diagnosis = diagnosis[:58] + "…"
+    return f"{patient_id} · {patient['age']}岁 / {patient['gender']} · {diagnosis}"
 
 
-def _review_status(item: dict) -> str:
-    if item.get("pairing_status") == "unavailable":
-        return "结果待核对"
-    return str(item.get("status") or "数据缺失")
+def _render_feature_table(features: list[dict]) -> None:
+    section_header("当前重点特征")
+    if not features:
+        st.markdown(
+            "<div class='empty-state'>当前患者没有可展示的重点特征</div>",
+            unsafe_allow_html=True,
+        )
+        return
+    rows = []
+    for feature in features:
+        value = str(feature.get("value") or "").strip()
+        unit = str(feature.get("unit") or "").strip()
+        result = str(feature.get("result") or "").strip()
+        if not result:
+            result = f"{value} {unit}".strip() or "—"
+        rows.append(
+            {
+                "特征": feature.get("name") or "—",
+                "结果": result,
+                "状态": feature.get("status") or "已记录",
+                "来源": feature.get("source") or "结构化资料",
+            }
+        )
+    feature_df = pd.DataFrame(rows)
+    st.dataframe(
+        feature_df[["特征", "结果", "状态", "来源"]],
+        hide_index=True,
+        width="stretch",
+        height=min(560, 42 + len(feature_df) * 35),
+        column_config={
+            "特征": st.column_config.TextColumn("特征", width="medium", pinned=True),
+            "结果": st.column_config.TextColumn("结果", width="large"),
+            "状态": st.column_config.TextColumn("状态", width="medium"),
+            "来源": st.column_config.TextColumn("来源", width="small"),
+        },
+    )
+
+
+def _render_timeline_tab(patient_id: str, events: list[dict]) -> None:
+    section_header("临床时间轴")
+    if not events:
+        st.markdown(
+            "<div class='empty-state'>当前15天窗口内没有带时间的临床记录</div>",
+            unsafe_allow_html=True,
+        )
+        return
+
+    if len(events) == 1:
+        visible_count = 1
+    else:
+        visible_count = st.slider(
+            "查看病程进度",
+            min_value=1,
+            max_value=len(events),
+            value=len(events),
+            format="第 %d 条记录",
+            key=f"patient_timeline_{patient_id}",
+        )
+    current = events[visible_count - 1]
+    st.markdown(
+        f"**当前时点：{current['time']}**　已展示当前及此前 {visible_count} / {len(events)} 条记录"
+    )
+    render_timeline(events[:visible_count], expandable=False)
+
+
+def _open_clinical_agent(patient_id: str) -> None:
+    navigate_to_patient_page("辅助诊断", patient_id)
+
+
+def _render_records_tab(records: list[dict], handover: str) -> None:
+    section_header("重点记录")
+    if records:
+        if len(records) == 1:
+            render_evidence_list(records, "record")
+        else:
+            left, right = st.columns(2)
+            for index, item in enumerate(records):
+                with (left if index % 2 == 0 else right):
+                    render_evidence_list([item], "record")
+    else:
+        st.markdown(
+            "<div class='empty-state'>当前患者没有可展示的重点记录</div>",
+            unsafe_allow_html=True,
+        )
+
+    section_header("交班摘要")
+    with st.container(border=True):
+        st.write(handover)
 
 
 def render() -> None:
-    render_header("患者工作台", "展示编号、15天结构化数据窗口、关键特征与可追溯来源")
+    render_header("病情详情")
+
+    try:
+        patients = get_patients(limit=600)
+    except (FileNotFoundError, ImportError, ValueError) as error:
+        st.warning(f"患者数据暂不可用：{error}")
+        return
+    if not patients:
+        st.info("当前数据表中没有患者记录。")
+        return
+
+    pending_patient_id = consume_pending_patient_id()
+    known_ids = {row["patient_id"] for row in patients}
+    requested_ids = [
+        pending_patient_id,
+        st.session_state.get("selected_patient_id"),
+        st.session_state.get("workspace_patient_selector"),
+    ]
+    for requested_id in requested_ids:
+        requested_id = normalize_patient_id(requested_id)
+        if requested_id and requested_id not in known_ids:
+            try:
+                patients.insert(0, get_patient_summary(requested_id))
+                known_ids.add(requested_id)
+            except KeyError:
+                pass
+
     lookup_col, lookup_action = st.columns([4, 1], vertical_alignment="bottom")
     lookup_id = lookup_col.text_input(
-        "按展示编号载入就诊样本",
+        "按患者编号查找",
         placeholder="例如 XD-AB12CD34EF",
         key="workspace_lookup_id",
     )
-    if lookup_action.button("载入", width="stretch", key="workspace_lookup_button"):
+    if lookup_action.button("查找", width="stretch", key="workspace_lookup_button"):
         try:
-            st.session_state.selected_patient_id = get_patient_summary(
-                lookup_id.strip().upper()
-            )["patient_id"]
+            found_id = get_patient_summary(normalize_patient_id(lookup_id))["patient_id"]
+            st.session_state.selected_patient_id = found_id
+            st.session_state.workspace_patient_selector = found_id
         except (KeyError, ValueError):
-            st.error("未找到该脱敏展示编号，请检查后重试。")
+            st.error("未找到该患者编号，请检查后重试。")
 
-    patients = get_patients(limit=320)
-    default_id = st.session_state.get("selected_patient_id")
-    known_ids = {row["patient_id"] for row in patients}
-    if default_id and default_id not in known_ids:
-        try:
-            patients.insert(0, get_patient_summary(default_id))
-        except KeyError:
-            st.session_state.selected_patient_id = None
-            default_id = None
-    ids = [row["patient_id"] for row in patients]
-    if default_id not in ids:
-        default_id = ids[0]
+    default_id = normalize_patient_id(st.session_state.get("selected_patient_id"))
+    if default_id not in known_ids:
+        default_id = patients[0]["patient_id"]
     patient_map = {row["patient_id"]: row for row in patients}
+    ids = list(patient_map)
+    if pending_patient_id in known_ids:
+        default_id = pending_patient_id
+        st.session_state.workspace_patient_selector = pending_patient_id
+    elif st.session_state.get("workspace_patient_selector") not in known_ids:
+        st.session_state.workspace_patient_selector = default_id
     selected = st.selectbox(
         "选择患者",
         ids,
-        index=ids.index(default_id),
-        format_func=lambda patient_id: (
-            f"{patient_id} · {patient_map[patient_id]['cohort_group']} · {patient_map[patient_id]['diagnosis']}"
-        ),
+        format_func=lambda patient_id: _patient_label(patient_id, patient_map),
+        key="workspace_patient_selector",
+        persist_state="session",
     )
     st.session_state.selected_patient_id = selected
+
+    with st.container(horizontal_alignment="right", key="workspace_quick_action"):
+        st.button(
+            "前往辅助诊断",
+            key=f"workspace_to_agent_{selected}",
+            icon=":material/chat:",
+            on_click=_open_clinical_agent,
+            args=(selected,),
+            width="content",
+        )
+
     detail = get_patient_detail(selected)
-    profile, review = detail["profile"], detail["review"]
-    render_profile_strip(profile)
+    render_profile_strip(detail["profile"])
 
-    review_col, factors_col, status_col = st.columns([1.1, 1.3, 1])
-    with review_col:
-        render_review_hero(review)
-    with factors_col:
-        section_header("结构化复核信号", "从当前数据库字段解析")
-        with st.container(border=True, height=180):
-            items = detail["evidence"]["supporting"]
-            if not items:
-                st.caption("当前未检出预设异常信号")
-            for item in items[:6]:
-                st.markdown(f"<span class='factor-chip'>{html.escape(item['title'])}</span>", unsafe_allow_html=True)
-    with status_col:
-        section_header("数据窗口摘要", "不显示原始登记号/就诊号")
-        with st.container(border=True, height=180):
-            st.markdown(f"**数据阶段**  \n{profile['stage']}")
-            st.markdown(f"**最近结构化事件**  \n{profile['latest_event']}")
-            st.markdown(f"**复核状态**  \n{profile['monitoring']}")
-
-    tabs = st.tabs(["重点特征", "生命体征", "检验结果", "临床时间轴", "证据与交班"])
-    with tabs[0]:
-        features = detail["important_features"]
-        confirmed_features = [item for item in features if _has_reliable_result(item)]
-        review_features = [item for item in features if not _has_reliable_result(item)]
-
-        section_header("当前重点特征", "仅展示可确认的值、单位和来源")
-        if confirmed_features:
-            feature_df = pd.DataFrame(
-                [
-                    {
-                        "特征": item["name"],
-                        "结果": item["value"],
-                        "单位": item.get("unit", ""),
-                        "状态": item.get("status", "已记录"),
-                        "来源": item.get("source", "结构化数据"),
-                    }
-                    for item in confirmed_features
-                ]
-            )
-            st.dataframe(feature_df, hide_index=True, width="stretch")
-        else:
-            st.markdown("<div class='empty-state'>当前患者没有可确认结果的重点特征</div>", unsafe_allow_html=True)
-
-        if review_features:
-            section_header("待核对数据", "仅确认项目存在或当前结果缺失")
-            review_df = pd.DataFrame(
-                [
-                    {
-                        "项目": item["name"],
-                        "状态": _review_status(item),
-                        "来源": item.get("source", "结构化数据"),
-                    }
-                    for item in review_features
-                ]
-            )
-            st.dataframe(review_df, hide_index=True, width="stretch")
-        st.info("待核对项目不会参与异常信号判定，也不会被强行合并成模型概率。")
-    with tabs[1]:
-        section_header("生命体征结构化快照", "当前数据为聚合窗口，并非连续床旁监护曲线")
-        vitals = detail["observations"]["vitals"]
-        paired_vitals = [item for item in vitals if _has_reliable_result(item)]
-        review_vitals = [item for item in vitals if not _has_reliable_result(item)]
-        if paired_vitals:
-            st.plotly_chart(
-                vital_snapshot_chart(paired_vitals),
-                width="stretch",
-                config={"displayModeBar": False},
-            )
-            vital_df = pd.DataFrame(
-                [
-                    {
-                        "相对时间": item.get("time", "15天窗口内"),
-                        "项目": item["item"],
-                        "结果": item["value"],
-                        "单位": item.get("unit", ""),
-                        "标记": item.get("flag", ""),
-                    }
-                    for item in paired_vitals
-                ]
-            )
-            st.dataframe(
-                vital_df,
-                hide_index=True,
-                width="stretch",
-            )
-        elif review_vitals:
-            st.info("已发现生命体征项目，但当前数据库无法恢复项目与数值的对应关系。")
-        else:
-            st.markdown("<div class='empty-state'>当前患者无结构化生命体征记录</div>", unsafe_allow_html=True)
-
-        if review_vitals:
-            section_header("待核对生命体征项目", "不展示无法确认归属的数值")
-            st.dataframe(
-                pd.DataFrame(
-                    [
-                        {"项目": item["item"], "状态": "结果待核对", "来源": "护理测量"}
-                        for item in review_vitals
-                    ]
-                ),
-                hide_index=True,
-                width="stretch",
-            )
-    with tabs[2]:
-        section_header("关键检验指标", "优先展示数据库中实际存在的心肌损伤、凝血、肾功能与炎症特征")
-        labs = detail["observations"]["laboratory"]
-        paired_labs = [item for item in labs if _has_reliable_result(item)]
-        review_labs = [item for item in labs if not _has_reliable_result(item)]
-        if paired_labs:
-            lab_df = pd.DataFrame(
-                [
-                    {
-                        "相对时间": item.get("time", "15天窗口内"),
-                        "重点特征": item.get("display_name", item["item"]),
-                        "原始检验项": item["item"],
-                        "结果": item["value"],
-                        "单位": item.get("unit", ""),
-                        "异常": item.get("flag", ""),
-                    }
-                    for item in paired_labs
-                ]
-            )
-            st.dataframe(lab_df, hide_index=True, width="stretch")
-        elif review_labs:
-            st.info("已发现检验项目，但当前数据库无法恢复项目与结果、单位及采集时间的对应关系。")
-        else:
-            st.markdown("<div class='empty-state'>当前患者无可解析的结构化检验结果</div>", unsafe_allow_html=True)
-
-        if review_labs:
-            section_header("已发现的检验项目", "结果待核对")
-            st.dataframe(
-                pd.DataFrame(
-                    [
-                        {
-                            "重点特征": item.get("display_name", item["item"]),
-                            "原始检验项": item["item"],
-                            "状态": "结果待核对",
-                            "来源": item.get("source", "检验结果"),
-                        }
-                        for item in review_labs
-                    ]
-                ),
-                hide_index=True,
-                width="stretch",
-            )
-    with tabs[3]:
-        section_header("临床时间轴", "仅由数据库实际时间字段构建；日期转换为相对时间")
-        render_timeline(detail["timeline"])
-    with tabs[4]:
-        col_a, col_b, col_c = st.columns(3)
-        with col_a:
-            section_header("支持复核的信息")
-            render_evidence_list(detail["evidence"]["supporting"], "supporting")
-        with col_b:
-            section_header("反向或边界信息")
-            render_evidence_list(detail["evidence"]["counter"], "counter")
-        with col_c:
-            section_header("关键数据缺口")
-            render_evidence_list(detail["evidence"]["missing"], "missing")
-        section_header("临床交班摘要", "数据库结构化摘要 · 需专业人员复核")
-        with st.container(border=True):
-            st.write(detail["handover"])
-            a, b, c = st.columns(3)
-            if a.button("生成交班摘要", type="primary", width="stretch"):
-                st.session_state.handover_generated = detail["handover"]
-                st.success("已生成结构化交班摘要")
-            if b.button("创建复核任务草稿", width="stretch"):
-                st.session_state.created_task = f"复核 {selected} 结构化证据"
-                st.success("已生成任务草稿，未写入临床系统")
-            if c.button("转到临床智能体", width="stretch"):
-                st.session_state.agent_scope_selector = selected
-                st.session_state.pending_page = "临床智能体"
-                st.rerun()
-            st.caption("回顾性数据展示，不构成实时预测、诊断或医嘱。")
-
+    feature_tab, timeline_tab, records_tab = st.tabs(
+        ["重点特征", "临床时间轴", "证据与交班"]
+    )
+    with feature_tab:
+        _render_feature_table(detail["important_features"])
+    with timeline_tab:
+        _render_timeline_tab(selected, detail["timeline"])
+    with records_tab:
+        evidence = detail.get("evidence", {})
+        records = [
+            *evidence.get("supporting", []),
+            *evidence.get("counter", []),
+        ]
+        _render_records_tab(records, detail["handover"])

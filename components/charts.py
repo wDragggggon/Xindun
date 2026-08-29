@@ -80,6 +80,83 @@ def feature_coverage_chart(rows: list[dict]) -> go.Figure:
     return fig
 
 
+def _distribution_bar_chart(
+    rows: list[dict],
+    colors: dict[str, str],
+    *,
+    height: int = 285,
+) -> go.Figure:
+    fig = go.Figure(
+        go.Bar(
+            x=[row["label"] for row in rows],
+            y=[row["count"] for row in rows],
+            marker_color=[colors.get(row["key"], "#176BCE") for row in rows],
+            text=[str(row["count"]) for row in rows],
+            textposition="outside",
+            cliponaxis=False,
+            hovertemplate="%{x}: %{y} 人<extra></extra>",
+        )
+    )
+    fig.update_layout(
+        **PLOT_LAYOUT,
+        height=height,
+        showlegend=False,
+        xaxis=dict(title=None, tickangle=0),
+        yaxis=dict(title=None, rangemode="tozero", gridcolor="#E9EFF5", fixedrange=True),
+    )
+    return fig
+
+
+def prediction_time_window_chart(rows: list[dict]) -> go.Figure:
+    return _distribution_bar_chart(
+        rows,
+        {
+            "day_0": "#D64545",
+            "day_1": "#E26D4A",
+            "day_2": "#D9912B",
+            "day_1_2": "#D9912B",
+            "day_3_14": "#4E91D8",
+        },
+    )
+
+
+def prediction_risk_distribution_chart(rows: list[dict]) -> go.Figure:
+    return _distribution_bar_chart(rows, RISK_COLORS)
+
+
+def prediction_review_chart(rows: list[dict]) -> go.Figure:
+    counts = [row["count"] for row in rows]
+    fig = go.Figure(
+        go.Pie(
+            labels=[row["label"] for row in rows],
+            values=counts,
+            hole=0.64,
+            marker_colors=["#D9912B", "#4E91D8"],
+            textinfo="percent",
+            textposition="inside",
+            insidetextfont=dict(color="white", size=11),
+            hovertemplate="%{label}: %{value} 人（%{percent}）<extra></extra>",
+        )
+    )
+    total = sum(counts)
+    fig.update_layout(
+        **PLOT_LAYOUT,
+        height=285,
+        showlegend=True,
+        legend=dict(orientation="h", y=-0.08, x=0.5, xanchor="center"),
+        annotations=[
+            dict(
+                text=f"<b>{total}</b><br><span style='font-size:11px'>已评估</span>",
+                x=0.5,
+                y=0.5,
+                showarrow=False,
+                font_size=17,
+            )
+        ],
+    )
+    return fig
+
+
 def signal_curve(snapshots: list[dict], current_index: int | None = None, height: int = 320) -> go.Figure:
     visible = snapshots if current_index is None else snapshots[: current_index + 1]
     fig = go.Figure(

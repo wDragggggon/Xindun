@@ -6,9 +6,9 @@ import streamlit as st
 
 
 EVENT_COLORS = {
-    "Admission": "#176BCE", "Medical Record": "#5C7CFA", "Vital Sign": "#16A7B7",
-    "Laboratory": "#8B5CF6", "Echo": "#D9912B", "PCI": "#23865B",
-    "Alert": "#D64545", "Data Gap": "#7B8DA3",
+    "入院记录": "#176BCE", "病历记录": "#5C7CFA", "生命体征": "#16A7B7",
+    "检验结果": "#8B5CF6", "心脏超声": "#D9912B", "介入治疗": "#23865B",
+    "重点关注": "#D64545", "资料待核对": "#7B8DA3",
 }
 
 

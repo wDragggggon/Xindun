@@ -4,6 +4,7 @@ __pycache__/
 .streamlit/secrets.toml
 .env
 patient_data.db
+chat_history.db
 *.db-wal
 *.db-shm
 clean_*.xlsx

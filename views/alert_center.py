@@ -12,7 +12,7 @@ from services.data_api import get_alerts, get_tasks
 
 
 def render() -> None:
-    render_header("预警中心", "基于上传数据库回顾性标签生成复核工作列表；不代表实时模型告警")
+    render_header("重点患者")
     alerts = get_alerts(limit=40)
     overrides = st.session_state.setdefault("alert_overrides", {})
     audit = st.session_state.setdefault("audit_log", [])
@@ -28,7 +28,7 @@ def render() -> None:
 
     left, right = st.columns([1.6, 1])
     with left:
-        section_header("回顾性重点记录", "列表由数据库实时读取，状态修改仅保存在当前会话")
+        section_header("回顾性重点记录")
         status = st.selectbox("状态", ["全部"] + sorted({row["status"] for row in alerts}))
         filtered = [row for row in alerts if status == "全部" or row["status"] == status]
         table = pd.DataFrame(filtered)
@@ -40,7 +40,7 @@ def render() -> None:
         else:
             st.markdown("<div class='empty-state'>当前筛选条件下暂无记录</div>", unsafe_allow_html=True)
     with right:
-        section_header("复核详情", "Session-local workflow")
+        section_header("复核详情")
         selected_id = st.selectbox("选择记录", [row["alert_id"] for row in alerts])
         selected = next(row for row in alerts if row["alert_id"] == selected_id)
         st.markdown(
@@ -58,22 +58,22 @@ def render() -> None:
         for column, label, new_status in [(a, "确认", "已复核"), (b, "处理中", "处理中"), (c, "误报", "已标记误报")]:
             if column.button(label, key=f"act_{label}_{selected_id}", width="stretch"):
                 overrides[selected_id] = new_status
-                audit.insert(0, {"time": datetime.now().strftime("%H:%M:%S"), "action": label, "target": selected_id, "operator": "当前演示用户"})
+                audit.insert(0, {"time": datetime.now().strftime("%H:%M:%S"), "action": label, "target": selected_id, "operator": "当前用户"})
                 st.rerun()
-        if st.button("进入患者工作台", type="primary", width="stretch"):
+        if st.button("进入患者评估", type="primary", width="stretch"):
             st.session_state.selected_patient_id = selected["patient_id"]
-            st.session_state.pending_page = "患者工作台"
+            st.session_state.pending_page = "患者评估"
             st.rerun()
 
     task_col, audit_col = st.columns(2)
     with task_col:
-        section_header("复核任务草稿", "未持久化到临床系统")
+        section_header("复核任务草稿")
         tasks = pd.DataFrame(get_tasks(limit=16)).rename(
             columns={"title": "任务", "patient_id": "展示编号", "priority": "优先级", "due": "截止", "owner": "负责人", "status": "状态"}
         )
         st.dataframe(tasks[["任务", "展示编号", "优先级", "截止", "负责人", "状态"]], hide_index=True, width="stretch", height=260)
     with audit_col:
-        section_header("操作审计", "仅当前 Streamlit 会话")
+        section_header("操作审计")
         if audit:
             st.dataframe(pd.DataFrame(audit), hide_index=True, width="stretch", height=260)
         else:
