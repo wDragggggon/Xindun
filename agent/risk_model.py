@@ -18,9 +18,8 @@ RISK_SYSTEM_PROMPT = """
 1. 不得补充用户未提供的症状、检查、诊断、治疗或结局。
 2. 缺失信息表示未知，不能视为正常或阴性。
 3. 数据库回顾性标签、病例分组和预测截点后结局不得参与预测。
-4. 输入中的近0～1天、2天前、3～14天前是预测截点前的观察窗，不是未来破裂时间窗。
-5. 输出必须包含且只包含一个 <think>...</think> 和一个 <answer>...</answer>；不要输出 Markdown 代码围栏或 JSON。
-6. <think> 中必须依次使用“关键依据：”“反向依据：”“不确定性：”“综合判断：”四段，简洁说明模型如何形成判断；不得输出其他标题。<answer> 中给出最终预测结果。
+4. 输出必须包含且只包含一个 <think>...</think> 和一个 <answer>...</answer>；不要输出 Markdown 代码围栏或 JSON。
+5. <think> 中说明模型使用的关键证据、反向证据和不确定性；<answer> 中给出最终预测结果。
 """.strip()
 
 
@@ -61,35 +60,14 @@ def _ordered_urls(patient_id: str, urls: tuple[str, ...]) -> list[str]:
 def parse_risk_output(raw_output: str) -> dict[str, Any]:
     """Parse the model tags while retaining the exact raw response for audit."""
     raw = str(raw_output or "").strip()
-
-    def last_tag(tag: str) -> tuple[str, bool]:
-        lowered = raw.lower()
-        close_token = f"</{tag}>"
-        open_token = f"<{tag}>"
-        close_at = lowered.rfind(close_token)
-        if close_at < 0:
-            return "", False
-        open_at = lowered.rfind(open_token, 0, close_at)
-        if open_at < 0:
-            return "", False
-        value = raw[open_at + len(open_token) : close_at].strip()
-        while value.lower().startswith(open_token):
-            value = value[len(open_token) :].lstrip()
-        return value, True
-
-    thinking, has_think_tag = last_tag("think")
-    answer, has_answer_tag = last_tag("answer")
-    if not has_answer_tag:
+    think_match = re.search(r"<think>\s*(.*?)\s*</think>", raw, flags=re.I | re.S)
+    answer_match = re.search(r"<answer>\s*(.*?)\s*</answer>", raw, flags=re.I | re.S)
+    thinking = think_match.group(1).strip() if think_match else ""
+    if answer_match:
+        answer = answer_match.group(1).strip()
+    else:
         answer = re.sub(r"<think>.*?</think>", "", raw, flags=re.I | re.S)
         answer = re.sub(r"</?answer>", "", answer, flags=re.I).strip()
-    if not thinking:
-        before_answer = re.split(r"<answer>", raw, maxsplit=1, flags=re.I)[0]
-        thinking = re.sub(r"</?think>", "", before_answer, flags=re.I).strip()
-
-    if has_answer_tag:
-        answer = answer.strip()
-    else:
-        answer = answer.strip()
 
     fields: dict[str, str] = {}
     for key in (
@@ -106,8 +84,8 @@ def parse_risk_output(raw_output: str) -> dict[str, Any]:
         "thinking": thinking,
         "answer": answer,
         "fields": fields,
-        "has_think_tag": has_think_tag,
-        "has_answer_tag": has_answer_tag,
+        "has_think_tag": think_match is not None,
+        "has_answer_tag": answer_match is not None,
         "raw_output": raw,
     }
 
@@ -156,54 +134,33 @@ class CardiacRuptureRiskModel:
 
         # Test doubles and some OpenAI-compatible servers may ignore stream=True.
         if hasattr(response, "choices"):
-            message = response.choices[0].message
-            reasoning = str(getattr(message, "reasoning_content", "") or "")
-            content = str(message.content or "")
-            if reasoning:
-                _emit(callback, {"type": "risk_think_delta", "delta": reasoning})
-                content = f"<think>{reasoning}</think>{content}"
+            content = str(response.choices[0].message.content or "")
             if content:
                 _emit(
                     callback,
-                    {"type": "risk_delta", "delta": content},
+                    {"type": "risk_delta", "endpoint": label, "delta": content},
                 )
             return content, label
 
-        content_chunks: list[str] = []
-        reasoning_chunks: list[str] = []
+        chunks: list[str] = []
         for chunk in response:
             choices = getattr(chunk, "choices", None) or []
             if not choices:
                 continue
             delta = getattr(choices[0], "delta", None)
             content = getattr(delta, "content", "") if delta is not None else ""
-            reasoning = (
-                getattr(delta, "reasoning_content", "") if delta is not None else ""
-            )
-            if reasoning:
-                text = str(reasoning)
-                reasoning_chunks.append(text)
-                _emit(callback, {"type": "risk_think_delta", "delta": text})
             if not content:
                 continue
             text = str(content)
-            content_chunks.append(text)
-            _emit(callback, {"type": "risk_delta", "delta": text})
-        content_text = "".join(content_chunks)
-        reasoning_text = "".join(reasoning_chunks)
-        raw_text = (
-            f"<think>{reasoning_text}</think>{content_text}"
-            if reasoning_text
-            else content_text
-        )
-        return raw_text, label
+            chunks.append(text)
+            _emit(callback, {"type": "risk_delta", "endpoint": label, "delta": text})
+        return "".join(chunks), label
 
     def predict(
         self,
         patient_id: str,
         callback: RiskEventCallback | None = None,
     ) -> dict[str, Any]:
-        """Load one patient's current clinical context and run prediction."""
         if not self.settings.is_configured:
             return {
                 "error": "心脏破裂垂直模型尚未配置",
@@ -217,45 +174,10 @@ class CardiacRuptureRiskModel:
                 "sources": [],
             }
 
-        from services.clinical_context import get_patient_clinical_context
+        from services.workbook_data import get_patient_prediction_context
 
-        prediction_input = get_patient_clinical_context(patient_id)
-        return self.predict_with_context(
-            patient_id,
-            prediction_input,
-            callback=callback,
-        )
-
-    def predict_with_context(
-        self,
-        patient_id: str,
-        prediction_input: dict[str, Any],
-        callback: RiskEventCallback | None = None,
-    ) -> dict[str, Any]:
-        """Run prediction from an already loaded patient context."""
-        if not self.settings.is_configured:
-            return {
-                "error": "心脏破裂垂直模型尚未配置",
-                "patient_id": patient_id,
-                "sources": [],
-            }
-        if patient_id == "ALL_PATIENTS":
-            return {
-                "error": "calculate_risk 仅支持当前单个患者，不支持全队列批量预测",
-                "patient_id": patient_id,
-                "sources": [],
-            }
-
-        if prediction_input.get("error"):
-            return prediction_input | {"sources": prediction_input.get("sources", [])}
-        clinical_text = str(prediction_input.get("clinical_input") or "").strip()
-        if not clinical_text:
-            return {
-                "error": "患者资料中没有可供模型使用的 clinical_input",
-                "patient_id": patient_id,
-                "prediction_input": prediction_input,
-                "sources": prediction_input.get("sources", []),
-            }
+        prediction_input = get_patient_prediction_context(patient_id)
+        clinical_text = prediction_input["clinical_text"]
         started_at = time.monotonic()
         failures: list[dict[str, str]] = []
 
@@ -272,7 +194,7 @@ class CardiacRuptureRiskModel:
                 if not parsed["answer"]:
                     raise ValueError("模型未返回有效 answer")
                 duration = round(time.monotonic() - started_at, 2)
-                actual_source = "心脏破裂预测模型"
+                actual_source = f"心脏破裂垂直模型 / {used_endpoint} / {self.settings.model}"
                 result = {
                     "patient_id": patient_id,
                     "available": True,
@@ -284,7 +206,7 @@ class CardiacRuptureRiskModel:
                     "prediction": parsed,
                     "failed_endpoints": failures,
                     "notice": (
-                        "这是预测模型基于预测截点前资料生成的辅助预测，"
+                        "这是垂直模型基于预测截点前资料生成的辅助预测，"
                         "不是确诊、概率校准结果或处置建议，需由医生结合完整病历复核。"
                     ),
                     "sources": [*prediction_input.get("sources", []), actual_source],
@@ -293,6 +215,7 @@ class CardiacRuptureRiskModel:
                     callback,
                     {
                         "type": "risk_complete",
+                        "endpoint": used_endpoint,
                         "duration_seconds": duration,
                         "thinking": parsed["thinking"],
                         "answer": parsed["answer"],

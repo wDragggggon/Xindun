@@ -5,10 +5,7 @@ from dataclasses import dataclass
 
 
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
-DEFAULT_MODEL = "qwen3.7-plus"
-DEFAULT_CONTEXT_MODEL = "qwen3.7-plus"
-DEFAULT_CONTEXT_TIMEOUT_SECONDS = 12.0
-DEFAULT_KNOWLEDGE_TIMEOUT_SECONDS = 15.0
+DEFAULT_MODEL = "qwen-plus"
 DEFAULT_RISK_MODEL = "cardiac-rupture-qwen38"
 DEFAULT_RISK_API_KEY = "cardiac-rupture-local-key"
 DEFAULT_RISK_URLS = (
@@ -70,42 +67,6 @@ def get_agent_settings() -> AgentSettings:
         base_url=_setting("BAILIAN_COMPATIBLE_URL", DEFAULT_BASE_URL).rstrip("/"),
         model=_setting("BAILIAN_MODEL", DEFAULT_MODEL),
     )
-
-
-def get_context_model() -> str:
-    """Model used only to compress already-grounded clinical facts."""
-    return _setting("BAILIAN_CONTEXT_MODEL", DEFAULT_CONTEXT_MODEL)
-
-
-def get_context_timeout_seconds() -> float:
-    """Keep optional clinical-text compression within a short fallback window."""
-    raw = _setting(
-        "CLINICAL_CONTEXT_TIMEOUT_SECONDS",
-        str(DEFAULT_CONTEXT_TIMEOUT_SECONDS),
-    )
-    try:
-        configured = float(raw)
-    except (TypeError, ValueError):
-        configured = DEFAULT_CONTEXT_TIMEOUT_SECONDS
-    return min(15.0, max(10.0, configured))
-
-
-def get_knowledge_timeout_seconds() -> float:
-    """Bound optional knowledge clarification so it cannot block the UI."""
-    raw = _setting(
-        "KNOWLEDGE_TIMEOUT_SECONDS",
-        str(DEFAULT_KNOWLEDGE_TIMEOUT_SECONDS),
-    )
-    try:
-        configured = float(raw)
-    except (TypeError, ValueError):
-        configured = DEFAULT_KNOWLEDGE_TIMEOUT_SECONDS
-    return min(20.0, max(10.0, configured))
-
-
-def context_compression_enabled() -> bool:
-    value = _setting("CLINICAL_CONTEXT_LLM_ENABLED", "1").lower()
-    return value not in {"0", "false", "no", "off"}
 
 
 def get_risk_model_settings() -> RiskModelSettings:

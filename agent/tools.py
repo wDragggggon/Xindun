@@ -4,8 +4,7 @@ from typing import Any, Callable
 
 
 COHORT_SCOPE_ID = "ALL_PATIENTS"
-DATABASE_SOURCE = "SQLite patient_data.db"
-
+WORKBOOK_SOURCE = "clean_心脏破裂完整版（15天窗口）.xlsx（只读）"
 
 LOCAL_KNOWLEDGE = [
     {
@@ -41,34 +40,116 @@ LOCAL_KNOWLEDGE = [
         "keywords": ["破裂", "风险", "预测", "模型", "概率"],
         "title": "回顾性标签与预测结果的区别",
         "content": (
-            "数据库 label 是回顾性队列结局，不是未来风险概率。"
-            "calculate_risk 调用的垂直模型输出14天预测标签、时间窗和证据支持度；"
-            "该结果仍需临床复核，不能替代诊断。"
+            "工作簿 label 是回顾性目标事件标签，不是未来风险概率；"
+            "cutoff_time 是数据窗口截止时间，不是预测破裂时间。"
+            "只有已配置垂直模型返回的结果才能作为模型预测展示，且仍需临床复核。"
         ),
         "source": "本地审核知识条目 / CR-KB-005",
     },
 ]
 
 
-def get_patient_current_symptoms(patient_id: str) -> dict[str, Any]:
-    """Return pre-cutoff symptoms and clinical changes in three past observation windows."""
+def get_patient_timeline(patient_id: str) -> dict[str, Any]:
     if patient_id == COHORT_SCOPE_ID:
         return {
             "scope": COHORT_SCOPE_ID,
-            "error": "当前症状工具仅支持前端当前选中的单个患者",
-            "sources": [],
+            "window_days": 15,
+            "event_count": 0,
+            "events": [],
+            "notice": "时间轴仅适用于单条就诊记录。",
+            "sources": [WORKBOOK_SOURCE],
         }
-    from services.clinical_context import get_patient_clinical_context
+    from services.workbook_data import get_encounter_detail
 
-    return get_patient_clinical_context(patient_id)
+    detail = get_encounter_detail(patient_id)
+    events = detail["timeline"]
+    return {
+        "patient_id": patient_id,
+        "window_days": 15,
+        "event_count": len(events),
+        "events": events,
+        "notice": "时间来自工作簿真实字段；聚合列表缺少事件级关联键时不会按位置配对。",
+        "sources": [WORKBOOK_SOURCE, "工作簿时间字段解析"],
+    }
+
+
+def _feature_payload(records: list[dict], limit: int = 20) -> list[dict[str, str]]:
+    return [
+        {
+            "name": str(item.get("field") or "未命名字段"),
+            "value": str(item.get("value") or "暂无记录")[:1200],
+            "source": str(item.get("source") or WORKBOOK_SOURCE),
+        }
+        for item in records[:limit]
+    ]
+
+
+def extract_clinical_features(patient_id: str, focus: str = "") -> dict[str, Any]:
+    from services.workbook_data import get_encounter_detail, get_metrics
+
+    if patient_id == COHORT_SCOPE_ID:
+        metrics = get_metrics()
+        return {
+            "scope": COHORT_SCOPE_ID,
+            "cohort_features": {
+                "patient_count": metrics["patient_count"],
+                "encounter_count": metrics["encounter_count"],
+                "outcome_distribution": {
+                    "label_1": metrics["target_event_count"],
+                    "label_0": metrics["encounter_count"] - metrics["target_event_count"],
+                },
+                "risk_available": False,
+                "focus": focus,
+            },
+            "notice": "队列统计只来自上传工作簿；当前没有可验证的模型风险分层字段。",
+            "sources": [WORKBOOK_SOURCE],
+        }
+
+    detail = get_encounter_detail(patient_id)
+    groups = detail["groups"]
+    all_records = [
+        *detail["basic"],
+        *groups["诊断信息"],
+        *groups["检查与检验"],
+        *groups["用药与医嘱"],
+        *groups["手术信息"],
+        *groups["病程记录"],
+    ]
+    unavailable = [
+        {
+            "title": "模型风险分层与预测时间不可用",
+            "detail": "工作簿没有可验证的模型输出字段，不能用 label 或 cutoff_time 替代。",
+            "source": "字段可用性检查",
+        }
+    ]
+    return {
+        "patient_id": patient_id,
+        "profile": detail["profile"],
+        "review": {
+            "level": "UNKNOWN",
+            "probability": None,
+            "notice": "无法判断风险等级。",
+        },
+        "important_features": _feature_payload(all_records, 24),
+        "features": {
+            "supporting": _feature_payload(groups["诊断信息"], 8),
+            "counter": [],
+            "missing": unavailable,
+        },
+        "data_quality": {
+            "event_pairing_rule": "仅在时间与内容唯一时直接配对；聚合列表不按位置猜测。",
+            "risk_field_available": False,
+        },
+        "sources": [WORKBOOK_SOURCE, "工作簿字段清洗与就诊级聚合"],
+    }
 
 
 def calculate_risk(patient_id: str, focus: str = "") -> dict[str, Any]:
-    """Call the local cardiac-rupture model for one selected patient."""
+    del focus
     if patient_id == COHORT_SCOPE_ID:
         return {
             "scope": COHORT_SCOPE_ID,
-            "error": "calculate_risk 仅支持当前单个患者，不支持全队列批量预测",
+            "error": "calculate_risk 仅支持当前单条就诊记录，不支持全队列批量预测。",
             "sources": [],
         }
     from agent.risk_model import predict_patient_risk
@@ -77,7 +158,6 @@ def calculate_risk(patient_id: str, focus: str = "") -> dict[str, Any]:
 
 
 def knowledge_search(query: str) -> dict[str, Any]:
-    """Search the local reviewed knowledge and safety-boundary entries."""
     normalized = str(query or "").strip().lower()
     matches = [
         item
@@ -93,9 +173,8 @@ def knowledge_search(query: str) -> dict[str, Any]:
         "notice": (
             "已返回匹配的本地审核知识条目。"
             if selected
-            else "当前本地审核知识库没有与该问题匹配的条目，不能用其他主题条目替代。"
+            else "本地审核知识库没有匹配条目，不能用其他主题替代。"
         ),
-        "limits": "未在知识条目中明确提供的数值阈值、正常范围或患者事实，不得自行补充。",
         "sources": [item["source"] for item in selected],
     }
 
@@ -103,26 +182,20 @@ def knowledge_search(query: str) -> dict[str, Any]:
 def _patient_parameter() -> dict[str, Any]:
     return {
         "type": "string",
-        "description": "当前脱敏展示编号；全队列范围由系统自动设置为 ALL_PATIENTS。",
+        "description": "前端当前选择的一条就诊记录；实际范围始终由系统覆盖。",
     }
 
 
 def _focus_parameter() -> dict[str, Any]:
-    return {
-        "type": "string",
-        "description": "全队列专项筛查条件。全队列问题应传入用户问题原文或核心条件；单患者范围可省略。",
-    }
+    return {"type": "string", "description": "需要重点核对的问题。"}
 
 
 TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
-            "name": "get_patient_current_symptoms",
-            "description": (
-                "读取当前患者预测截点前的症状、生命体征、检验、心脏影像、"
-                "再灌注与病程变化，并按近0～1天、2天前、3～14天前三个过去观察窗整理。"
-            ),
+            "name": "get_patient_timeline",
+            "description": "读取当前单条就诊记录的真实时间字段与结构化事件。",
             "parameters": {
                 "type": "object",
                 "properties": {"patient_id": _patient_parameter()},
@@ -134,11 +207,24 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "extract_clinical_features",
+            "description": "读取当前就诊的工作簿结构化字段、字段来源和数据缺口。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "patient_id": _patient_parameter(),
+                    "focus": _focus_parameter(),
+                },
+                "required": ["patient_id"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "calculate_risk",
-            "description": (
-                "调用本机心脏破裂垂直模型，预测当前患者未来14天是否发生心脏破裂，"
-                "并返回时间窗、证据支持度、<think> 推理和 <answer> 最终答案。仅支持单患者。"
-            ),
+            "description": "调用已配置的心脏破裂垂直模型；模型不可用时必须返回错误，不能自行推导。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -154,15 +240,10 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "knowledge_search",
-            "description": "搜索本地审核知识与安全边界，包括血流动力学、超声、检验、风险解释和治疗边界。",
+            "description": "搜索本地审核知识和安全边界。",
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "需要检索的临床复核问题或关键词。",
-                    }
-                },
+                "properties": {"query": {"type": "string"}},
                 "required": ["query"],
                 "additionalProperties": False,
             },
@@ -170,15 +251,16 @@ TOOL_SCHEMAS = [
     },
 ]
 
-
 TOOL_FUNCTIONS: dict[str, Callable[..., dict[str, Any]]] = {
-    "get_patient_current_symptoms": get_patient_current_symptoms,
+    "get_patient_timeline": get_patient_timeline,
+    "extract_clinical_features": extract_clinical_features,
     "calculate_risk": calculate_risk,
     "knowledge_search": knowledge_search,
 }
 
 PATIENT_CONTEXT_TOOLS = {
-    "get_patient_current_symptoms",
+    "get_patient_timeline",
+    "extract_clinical_features",
     "calculate_risk",
 }
 
@@ -187,12 +269,9 @@ def execute_tool(name: str, arguments: dict[str, Any], scope_id: str) -> dict[st
     function = TOOL_FUNCTIONS.get(name)
     if function is None:
         return {"error": f"未知或未启用的工具：{name}", "sources": []}
-
     clean_arguments = dict(arguments or {})
     if name in PATIENT_CONTEXT_TOOLS:
-        # The UI-selected scope always wins; the model cannot switch patient IDs.
         clean_arguments["patient_id"] = scope_id
-
     try:
         return function(**clean_arguments)
     except Exception as exc:

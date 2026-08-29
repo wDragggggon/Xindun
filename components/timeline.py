@@ -6,10 +6,30 @@ import streamlit as st
 
 
 EVENT_COLORS = {
-    "入院记录": "#176BCE", "病历记录": "#5C7CFA", "生命体征": "#16A7B7",
-    "检验结果": "#8B5CF6", "心脏超声": "#D9912B", "介入治疗": "#23865B",
-    "重点关注": "#D64545", "资料待核对": "#7B8DA3",
+    "门诊就诊": "#2563A8",
+    "急诊就诊": "#1D4F91",
+    "就诊记录": "#4776A8",
+    "入院": "#176BCE",
+    "入院记录": "#4668A8",
+    "诊断": "#315C8D",
+    "检查": "#157A8A",
+    "检验": "#7756B3",
+    "用药": "#A66A22",
+    "医嘱": "#7A6B30",
+    "病程": "#5A6C7D",
+    "查房": "#486A74",
+    "模型预测": "#7C3AED",
+    "高风险预警": "#C93636",
+    "手术": "#197653",
+    "出院": "#23865B",
+    "不良结局": "#8B2D2D",
+    "窗口截止": "#728197",
 }
+
+AGGREGATED_DETAIL_NOTICE = (
+    "该行以分号聚合了多个时间或内容，工作簿没有事件级关联键；"
+    "下列内容仅表示本次就诊范围内有记录，不按列表位置与时间强行配对："
+)
 
 
 def render_timeline(events: list[dict], expandable: bool = True) -> None:
@@ -17,7 +37,7 @@ def render_timeline(events: list[dict], expandable: bool = True) -> None:
         st.markdown('<div class="empty-state">当前时间窗内暂无可用临床事件</div>', unsafe_allow_html=True)
         return
     for event in events:
-        color = EVENT_COLORS.get(event["type"], "#176BCE")
+        color = EVENT_COLORS.get(event["type"], "#4C6B88")
         st.markdown(
             f"""
             <div class="timeline-item" style="--event-color:{color}">
@@ -26,13 +46,18 @@ def render_timeline(events: list[dict], expandable: bool = True) -> None:
               <div class="timeline-card">
                 <div class="timeline-title">{html.escape(event['title'])}</div>
                 <div class="timeline-summary">{html.escape(event['summary'])}</div>
-                <span class="source-tag">{html.escape(event['type'])} · {html.escape(event['source'])}</span>
+                <span class="source-tag">{html.escape(event['type'])} · 来源：{html.escape(event['source_field'])}</span>
               </div>
             </div>
             """,
             unsafe_allow_html=True,
         )
         if expandable:
-            with st.expander(f"查看证据 · {event['id']}"):
-                st.caption(f"数据来源：{event['source']} ｜ 已转换为相对时间并隐藏直接标识")
-                st.write(event["raw"])
+            with st.expander("展开详情", icon=":material/expand_more:"):
+                st.caption(
+                    f"数据类别：{event['source']}｜来源字段：{event['source_field']}"
+                )
+                detail = str(event.get("detail") or event["summary"])
+                if detail.startswith(AGGREGATED_DETAIL_NOTICE):
+                    detail = detail.removeprefix(AGGREGATED_DETAIL_NOTICE).lstrip()
+                st.write(detail)

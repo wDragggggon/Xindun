@@ -3,15 +3,16 @@ from __future__ import annotations
 import streamlit as st
 
 from components.access import require_access
+from components.footer import render_footer
 from components.sidebar import render_navigation
 from components.styles import inject_global_styles
 from config import APP_NAME
-from views import clinical_agent, dashboard, patient_workspace
+from views import about, clinical_agent, dashboard, home, patient_workspace
 
 
 st.set_page_config(
-    page_title=f"{APP_NAME} · 临床协作平台",
-    page_icon="🛡️",
+    page_title=f"{APP_NAME} · 心脏破裂风险辅助分析系统",
+    page_icon="assets/intelligent-heart-shield-logo.png",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
@@ -21,10 +22,9 @@ inject_global_styles()
 if not require_access():
     st.stop()
 
-if "active_page" not in st.session_state:
-    st.session_state.active_page = "急诊概览"
-if "selected_patient_id" not in st.session_state:
-    st.session_state.selected_patient_id = None
+st.session_state.setdefault("active_page", "首页")
+st.session_state.setdefault("selected_encounter_key", None)
+st.session_state.setdefault("chat_history", {})
 
 page = render_navigation()
 
@@ -41,9 +41,12 @@ if st.session_state.get("_last_rendered_page") != page:
     st.session_state._last_rendered_page = page
 
 ROUTES = {
+    "首页": home.render,
     "急诊概览": dashboard.render,
     "辅助诊断": clinical_agent.render,
     "病情详情": patient_workspace.render,
+    "关于": about.render,
 }
 
-ROUTES.get(page, dashboard.render)()
+ROUTES.get(page, home.render)()
+render_footer()

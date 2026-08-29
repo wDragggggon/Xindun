@@ -22,7 +22,7 @@ def render_kpi_card(label: str, value: str | int, delta: str, icon: str, color: 
 
 
 def risk_badge(level: str) -> str:
-    level = level if level in RISK_LABELS else "MEDIUM"
+    level = level if level in RISK_LABELS else "UNKNOWN"
     return f'<span class="risk-badge risk-{level}">{RISK_LABELS[level]}</span>'
 
 
@@ -32,9 +32,12 @@ def status_badge(status: str) -> str:
 
 def render_profile_strip(profile: dict) -> None:
     items = [
-        ("患者ID", profile["patient_id"]), ("年龄 / 性别", f"{profile['age']}岁 / {profile['gender']}"),
-        ("主要诊断", profile["diagnosis"]), ("相对入院时间", profile["admission_time"]),
-        ("来源科室", profile["ward"]), ("回顾性队列", profile["cohort_group"]),
+        ("患者编号", profile["regno"]),
+        ("就诊编号", profile["admno"]),
+        ("年龄 / 性别", f"{profile['age'] if profile['age'] is not None else '暂无'}岁 / {profile['gender']}"),
+        ("入院 / 就诊时间", profile["admission_time"]),
+        ("主要诊断", profile["diagnosis"]),
+        ("诊断科室", profile["department"]),
     ]
     body = "".join(f'<div class="profile-item"><div class="profile-label">{html.escape(k)}</div><div class="profile-value">{html.escape(str(v))}</div></div>' for k, v in items)
     st.markdown(f'<div class="profile-strip">{body}</div>', unsafe_allow_html=True)
